@@ -137,3 +137,53 @@ func TestLoadDone(t *testing.T) {
 		t.Errorf("next = %d — mau 4 (max batch003 + 1, jangan timpa bukti)", next)
 	}
 }
+
+// TestLoadWAFState — fase-2b: kandidat = id dgn note view 403/468 saja;
+// probed = id dgn note LAIN (sudah lewat jalur solver — idempoten mode WAF);
+// .tmp diabaikan; filter hanya kandidat BELUM probed.
+func TestLoadWAFState(t *testing.T) {
+	dir := t.TempDir()
+	base := dir + "/oaprobe-f2.json"
+	mk := func(name, body string) {
+		if err := os.WriteFile(dir+"/"+name, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("oaprobe-f2-batch001.json", `[
+		{"article_id":11,"oa_status":"unknown","note":"view HTTP 403"},
+		{"article_id":12,"oa_status":"unknown","note":"view HTTP 468"},
+		{"article_id":13,"oa_status":"free","note":""},
+		{"article_id":14,"oa_status":"unknown","note":"tanpa pointer PDF & tanpa pernyataan kuat (jujur — tetap unknown)"}
+	]`)
+	// Hasil probe jalur solver (note berubah → "sudah probed") — id11 gagal solve.
+	mk("oaprobe-f2-batch002.json", `[{"article_id":11,"oa_status":"unknown","note":"view: GET https://x/status 403"}]`)
+	// Crash di tengah → abaikan.
+	mk("oaprobe-f2-batch003.json.tmp", `[{"article_id":99,"oa_status":"unknown","note":"view HTTP 403"}]`)
+
+	w, err := loadWAFState(base)
+	if err != nil {
+		t.Fatalf("loadWAFState: %v", err)
+	}
+	if !w.cand[11] || !w.cand[12] {
+		t.Errorf("id 403/468 harus jadi kandidat: %v", w.cand)
+	}
+	if w.cand[13] || w.cand[14] || w.cand[99] {
+		t.Errorf("free/unknown-lain/.tmp tak boleh jadi kandidat: %v", w.cand)
+	}
+	if !w.probed[11] {
+		t.Error("id 11 (entry baru setelah probe solver) harus dianggap probed")
+	}
+	if w.probed[12] {
+		t.Error("id 12 belum pernah lewat solver — tak boleh probed")
+	}
+
+	// filter: nil = lepas; mode WAF = kandidat ∧ ¬probed.
+	all := []target{{id: 11}, {id: 12}, {id: 14}}
+	if got := filterWAFIDs(all, nil); len(got) != 3 {
+		t.Errorf("filter nil = %d target, mau 3 (tanpa filter)", len(got))
+	}
+	got := filterWAFIDs(all, w)
+	if len(got) != 1 || got[0].id != 12 {
+		t.Errorf("filter waf = %+v, mau hanya id 12 (11 sudah probed, 14 bukan kandidat)", got)
+	}
+}

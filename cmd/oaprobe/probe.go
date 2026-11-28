@@ -38,6 +38,7 @@ type prober struct {
 	gets    int
 	pagu    int
 	paguHit bool
+	waf     bool // mode fase-2b: GET lewat jalur solver (Get — 403/468 → hybrid)
 }
 
 // get = GET tunggal dgn pagu. Setelah pagu habis → error permanen (caller
@@ -51,6 +52,13 @@ func (p *prober) get(u string) ([]byte, int, string, error) {
 		return nil, 0, "", fmt.Errorf("pagu habis")
 	}
 	p.gets++
+	if p.waf {
+		// Fase-2b: jalur Get = std → 403/468 → hybrid (tls + BrowserSolve)
+		// → retry 1×. Final URL dikosongkan (Get tak mengembalikannya —
+		// jujur; pointer relatif di-resolve against t.url).
+		b, st, err := p.c.Get(u, "")
+		return b, st, "", err
+	}
 	return p.c.GetPlain(u, "")
 }
 

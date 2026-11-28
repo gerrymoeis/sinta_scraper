@@ -70,9 +70,10 @@ func (c *Client) hybridGet(rawURL, referer string) (int, []byte, error) {
 }
 
 // Get melakukan GET penuh: limiter → std GET → retry bila jaringan/429/5xx.
-// Balasan 403 dicoba sekali lewat jalur hybrid (doc 35); gagal solve/challenge
-// = terminal (tidak di-backoff — bukan gangguan jaringan).
-// Status non-200 selain 403/429/5xx TIDAK diretry (langsung dilaporkan —
+// Balasan 403 ATAU 468 (SafeLine — statusWAF468) dicoba sekali lewat jalur
+// hybrid (doc 35; 468 = fase-2b approve 28 Nov); gagal solve/challenge =
+// terminal (tidak di-backoff — bukan gangguan jaringan).
+// Status non-200 selain 403/468/429/5xx TIDAK diretry (langsung dilaporkan —
 // jujur utk probe/E1).
 func (c *Client) Get(rawURL, referer string) ([]byte, int, error) {
 	var lastErr error
@@ -82,12 +83,12 @@ func (c *Client) Get(rawURL, referer string) ([]byte, int, error) {
 		body, st, err := c.stdGet(rawURL, referer)
 		status = st
 
-		if err == nil && st == http.StatusForbidden {
-			// Fallback anti-WAF (approve user 4 Okt 2026 — doc 35).
+		if err == nil && (st == http.StatusForbidden || st == statusWAF468) {
+			// Fallback anti-WAF (approve user 4 Okt 2026 — doc 35; 468 28 Nov).
 			hs, hb, herr := c.hybridGet(rawURL, referer)
 			status = hs
 			switch {
-			case herr != nil && hs == http.StatusForbidden:
+			case herr != nil && (hs == http.StatusForbidden || hs == statusWAF468):
 				return nil, hs, herr // solver gagal / masih challenge → terminal
 			case herr != nil:
 				err = herr // jaringan → jatuh ke backoff di bawah

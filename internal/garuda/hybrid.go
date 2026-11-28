@@ -127,11 +127,21 @@ func (h *Hybrid) Solves() int {
 	return h.solves
 }
 
-// isChallenge = deteksi balasan challenge Cloudflare. Fakta fixture e5waf-*:
-// body memuat "Just a moment" (judul), jejak skrip /cdn-cgi/challenge-platform/,
-// atau variabel cf_chl_opt. Status WAJIB 403 — halaman200 normal juga memuat
-// beacon cdn-cgi (fakta e5waf-tls-j911home) jadi status jadi penjaga utama.
+// statusWAF468 = kode challenge SafeLine (Tencent WAF) — fakta live 28 Nov:
+// jme/jpm.ejournal.unsri.ac.id balas 468 + Set-Cookie sl-session (status
+// nonstandar IANA → praktis selalu challenge WAF, bukan jawaban sah).
+const statusWAF468 = 468
+
+// isChallenge = deteksi balasan challenge WAF. Dua kelas (fakta):
+//   - 468 = SafeLine (lihat statusWAF468) — langsung true, tanpa marker.
+//   - 403 = Cloudflare: body memuat "Just a moment" (judul), jejak skrip
+//     /cdn-cgi/challenge-platform/, atau variabel cf_chl_opt. Status WAJIB
+//     403 — halaman 200 normal juga memuat beacon cdn-cgi (fakta e5waf-tls-
+//     j911home) jadi status jadi penjaga utama.
 func isChallenge(status int, body []byte) bool {
+	if status == statusWAF468 {
+		return true
+	}
 	if status != http.StatusForbidden {
 		return false
 	}

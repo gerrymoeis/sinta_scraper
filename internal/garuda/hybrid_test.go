@@ -76,6 +76,8 @@ func TestIsChallenge(t *testing.T) {
 		{"403 cf_chl_opt", 403, `var cf_chl_opt = {cType: 'managed'}`, true},
 		{"403 cf-chl-", 403, `id="cf-chl-widget"`, true},
 		{"403 polos", 403, "Forbidden", false},
+		{"468 SafeLine tanpa body", 468, "", true},
+		{"468 SafeLine body polos", 468, "Forbidden", true},
 		{"200 dgn beacon cdn-cgi", 200, "/cdn-cgi/challenge-platform/", false},
 		{"200 dgn teks just a moment", 200, "Just a moment", false},
 		{"404 challenge-ish", 404, "Just a moment", false},
@@ -292,6 +294,32 @@ func TestGetFallbackHybrid(t *testing.T) {
 	}
 	if f.calls[0] != chromeUA+"|" {
 		t.Errorf("hybrid call = %q", f.calls[0])
+	}
+}
+
+// std 468 (SafeLine) → fallback hybrid juga dipanggil (fase-2b 28 Nov);
+// hybrid sukses → body dikembalikan; std hanya 1×.
+func TestGetFallback468(t *testing.T) {
+	var n int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		w.WriteHeader(468)
+	}))
+	defer srv.Close()
+
+	f := &fakeFetch{steps: []fetchStep{{st: 200, body: "LEWAT-HYBRID-468"}}}
+	h := newTestHybrid(f, &fakeSolver{})
+	c := newTestClient(h, http.DefaultTransport)
+
+	body, st, err := c.Get(srv.URL+"/jurnal", "")
+	if err != nil || st != 200 || string(body) != "LEWAT-HYBRID-468" {
+		t.Fatalf("st=%d body=%q err=%v", st, body, err)
+	}
+	if n != 1 {
+		t.Errorf("std GET = %d, want 1 (fallback tidak mengulang std)", n)
+	}
+	if len(f.calls) != 1 {
+		t.Errorf("hybrid calls=%d, want 1", len(f.calls))
 	}
 }
 

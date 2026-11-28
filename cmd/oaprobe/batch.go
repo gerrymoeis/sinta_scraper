@@ -37,25 +37,33 @@ import (
 
 // runBatched = driver mode batch (lihat header file). Self-terminating:
 // berhenti saat tak ada lagi target fresh, pagu habis (jujur), atau error.
+// waf (mode fase-2b, nil = non-WAF) = filter kandidat 403/468 yg belum
+// pernah di-probe jalur solver (idempoten sendiri — lihat wafState).
 func runBatched(db *sql.DB, phase string, batch int, outBase string,
-	subset map[int64]bool, delay time.Duration, pagu int) error {
+	subset map[int64]bool, waf *wafState, delay time.Duration, pagu int) error {
 
 	done, next, err := loadDone(outBase)
 	if err != nil {
 		return fmt.Errorf("baca artefak lama: %w", err)
 	}
-	p := &prober{c: newProbeClient(delay), pagu: pagu}
+	p := &prober{c: newProbeClient(delay), pagu: pagu, waf: waf != nil}
 
-	log.Printf("[oaprobe] MODE BATCH: phase=%s · batch=%d · done-dari-artefak=%d · lanjut putaran #%d",
-		phase, batch, len(done), next)
+	log.Printf("[oaprobe] MODE BATCH: phase=%s · batch=%d · waf-kandidat=%d · done-dari-artefak=%d · lanjut putaran #%d",
+		phase, batch, len(wafCand(waf)), len(done), next)
 	for round := next; ; round++ {
 		targets, err := loadTargets(db, phase, subset)
 		if err != nil {
 			return fmt.Errorf("load target putaran %d: %w", round, err)
 		}
+		targets = filterWAFIDs(targets, waf)
+		// idempoten: mode WAF pakai waf.probed; mode biasa pakai done umum.
+		skip := done
+		if waf != nil {
+			skip = waf.probed
+		}
 		fresh := make([]target, 0, len(targets))
 		for i := range targets {
-			if !done[targets[i].id] {
+			if !skip[targets[i].id] {
 				fresh = append(fresh, targets[i])
 			}
 		}
@@ -108,6 +116,9 @@ func runBatched(db *sql.DB, phase string, batch int, outBase string,
 		}
 		for _, r := range results {
 			done[r.ArticleID] = true
+			if waf != nil {
+				waf.probed[r.ArticleID] = true // idempoten mode WAF (in-memory)
+			}
 		}
 		log.Printf("[oaprobe] putaran %d: %d artikel diprobe → %s (GET kumulatif %d)",
 			round, len(results), art, p.gets)
@@ -155,6 +166,68 @@ func loadDone(outBase string) (map[int64]bool, int, error) {
 func batchPath(outBase string, n int) string {
 	base := strings.TrimSuffix(outBase, ".json")
 	return fmt.Sprintf("%s-batch%03d.json", base, n)
+}
+
+// wafState = mode fase-2b: cand = kandidat 403/468 dari artefak (note persis);
+// probed = id yg entry artefaknya SUDAH berubah (note lain — berarti pernah
+// diprobe jalur solver, berhasil maupun gagal). Idempoten mode WAF = probed
+// (bukan done umum — kandidat memang semua sudah ada di done fase-2).
+type wafState struct {
+	cand   map[int64]bool
+	probed map[int64]bool
+}
+
+// loadWAFState = baca artefak batch FINAL (.tmp diabaikan) → kandidat +
+// id yang sudah pernah di-probe jalur solver (lihat wafState).
+func loadWAFState(outBase string) (*wafState, error) {
+	base := strings.TrimSuffix(outBase, ".json")
+	files, err := filepath.Glob(base + "-batch*.json")
+	if err != nil {
+		return nil, err
+	}
+	w := &wafState{cand: map[int64]bool{}, probed: map[int64]bool{}}
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			return nil, err
+		}
+		var rs []res
+		if err := json.Unmarshal(raw, &rs); err != nil {
+			return nil, fmt.Errorf("%s: %w", f, err)
+		}
+		for _, r := range rs {
+			switch r.Note {
+			case "view HTTP 403", "view HTTP 468":
+				w.cand[r.ArticleID] = true
+			default:
+				w.probed[r.ArticleID] = true // sudah lewat jalur solver (entry baru)
+			}
+		}
+	}
+	return w, nil
+}
+
+// filterWAFIDs = saring target ke kandidat WAF yg BELUM pernah di-probe
+// solver (nil = tanpa filter — mode biasa).
+func filterWAFIDs(targets []target, w *wafState) []target {
+	if w == nil {
+		return targets
+	}
+	out := make([]target, 0, len(w.cand))
+	for i := range targets {
+		if w.cand[targets[i].id] && !w.probed[targets[i].id] {
+			out = append(out, targets[i])
+		}
+	}
+	return out
+}
+
+// wafCand = jumlah kandidat utk log (nil = mode biasa → 0).
+func wafCand(w *wafState) map[int64]bool {
+	if w == nil {
+		return map[int64]bool{}
+	}
+	return w.cand
 }
 
 // printFinal = VERIFIKASI BAWAAN mode production: distribusi OA akhir +

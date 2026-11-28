@@ -81,6 +81,7 @@ func main() {
 	delay := flag.Duration("delay", 700*time.Millisecond, "delay etis antar GET")
 	pagu := flag.Int("pagu", 0, "pagu GET total (0 = tanpa pagu; habis → stop jujur, artefak = yg terprobe)")
 	batch := flag.Int("batch", 0, "MODE PRODUCTION (R1): >0 = proses N artikel per putaran → artefak per putaran → APPLY OTOMATIS → putar s/d target habis (aman restart — done dibaca dari artefak lama); 0 = dry-run penuh seperti biasa")
+	retryWAF := flag.Bool("retry-waf", false, "MODE FASE-2B: probe ulang kandidat 403/468 dari artefak -out (GET lewat jalur solver hybrid: std → 403/468 → tls+BrowserSolve → retry 1×)")
 	flag.Parse()
 
 	db, err := sql.Open("sqlite", *dbPath)
@@ -103,9 +104,20 @@ func main() {
 	if err != nil {
 		log.Fatalf("GAGAL -journal: %v", err)
 	}
+	var waf *wafState
+	if *retryWAF {
+		// Fase-2b: kandidat = artefak -out dgn note view 403/468 (jujur);
+		// idempoten = entry artefak dgn note lain (sudah lewat solver).
+		waf, err = loadWAFState(*out)
+		if err != nil {
+			log.Fatalf("GAGAL baca kandidat WAF: %v", err)
+		}
+		log.Printf("[oaprobe] FASE-2B: %d kandidat 403/468 · %d sudah pernah di-probe solver (dari %s)",
+			len(waf.cand), len(waf.probed), *out)
+	}
 	if *batch > 0 {
 		// Mode production R1: putaran → apply → lanjut s/d habis (batch.go).
-		if err := runBatched(db, *phase, *batch, *out, subset, *delay, *pagu); err != nil {
+		if err := runBatched(db, *phase, *batch, *out, subset, waf, *delay, *pagu); err != nil {
 			log.Fatalf("GAGAL batch: %v", err)
 		}
 		return
@@ -114,13 +126,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("GAGAL load target: %v", err)
 	}
+	targets = filterWAFIDs(targets, waf)
 	log.Printf("[oaprobe] phase=%s · target = %d artikel unknown (pagu=%d)", *phase, len(targets), *pagu)
 	if len(targets) == 0 {
 		log.Print("[oaprobe] tidak ada target — selesai (jujur)")
 		return
 	}
 
-	p := &prober{c: newProbeClient(*delay), pagu: *pagu}
+	p := &prober{c: newProbeClient(*delay), pagu: *pagu, waf: *retryWAF}
 
 	results := make([]res, 0, len(targets))
 	for i := range targets {
