@@ -3,6 +3,7 @@ package main
 // ==== test oaprobe — parse pointer PDF + klasifikasi + pernyataan kuat ====
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -94,5 +95,45 @@ func TestStrongStatement(t *testing.T) {
 	// "OPEN ACCESS STATEMENT" sbg label sidebar = LEMAH (fakta smoke C7-a) → "".
 	if s, _ := strongStatement([]byte(`<h3>OPEN ACCESS STATEMENT</h3>`)); s != "" {
 		t.Errorf("label menu lemah → %q, mau kosong", s)
+	}
+}
+
+// TestBatchPath — artefak per putaran: urut & dapat dibaca ulang.
+func TestBatchPath(t *testing.T) {
+	if got := batchPath("data/oaprobe-f2.json", 7); got != "data/oaprobe-f2-batch007.json" {
+		t.Errorf("batchPath = %q", got)
+	}
+}
+
+// TestLoadDone — inti R1: (a) id dari artefak FINAL masuk done (termasuk
+// hasil unknown — anti-loop terhadap 403-WAF), (b) file .tmp DIABAIKAN
+// (crash di tengah apply → diprobe ulang, tak pernah dianggap selesai),
+// (c) nomor putaran lanjut dari indeks maksimum (tak menimpa bukti lama).
+func TestLoadDone(t *testing.T) {
+	dir := t.TempDir()
+	base := dir + "/oaprobe-f2.json"
+	mk := func(name, body string) {
+		if err := os.WriteFile(dir+"/"+name, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("oaprobe-f2-batch001.json", `[{"article_id":11,"oa_status":"free"},{"article_id":12,"oa_status":"unknown"}]`)
+	mk("oaprobe-f2-batch003.json", `[{"article_id":31,"oa_status":"unknown"}]`)
+	mk("oaprobe-f2-batch002.json.tmp", `[{"article_id":99,"oa_status":"free"}]`) // crash → abaikan
+
+	done, next, err := loadDone(base)
+	if err != nil {
+		t.Fatalf("loadDone: %v", err)
+	}
+	for _, id := range []int64{11, 12, 31} {
+		if !done[id] {
+			t.Errorf("id %d harus di-done (termasuk unknown — anti-loop)", id)
+		}
+	}
+	if done[99] {
+		t.Error("id 99 dari .tmp tak boleh di-done (harus diprobe ulang)")
+	}
+	if next != 4 {
+		t.Errorf("next = %d — mau 4 (max batch003 + 1, jangan timpa bukti)", next)
 	}
 }

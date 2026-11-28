@@ -15,10 +15,19 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"sinta-scraper/internal/corpus"
 	"sinta-scraper/internal/garuda"
 )
+
+// newProbeClient = client HTTP probe (UA politeness eksplisit; delay acak
+// [d,d] — dipakai mode dry-run & mode batch R1 supaya identik).
+func newProbeClient(d time.Duration) *garuda.Client {
+	return garuda.NewClient("oaprobe",
+		"sinta-scraper/1.0 (+https://github.com/gerrymoeis/sinta_scraper; polite OA access probe)",
+		d, d)
+}
 
 // maxHops = batas lanjutan pointer dlm HTML viewer (pola D3b licfix).
 const maxHops = 2

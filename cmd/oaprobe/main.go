@@ -47,8 +47,6 @@ import (
 	"strings"
 	"time"
 
-	"sinta-scraper/internal/garuda"
-
 	_ "modernc.org/sqlite"
 )
 
@@ -82,6 +80,7 @@ func main() {
 	out := flag.String("out", "data/oaprobe-f1.json", "path artefak JSON hasil dry-run")
 	delay := flag.Duration("delay", 700*time.Millisecond, "delay etis antar GET")
 	pagu := flag.Int("pagu", 0, "pagu GET total (0 = tanpa pagu; habis → stop jujur, artefak = yg terprobe)")
+	batch := flag.Int("batch", 0, "MODE PRODUCTION (R1): >0 = proses N artikel per putaran → artefak per putaran → APPLY OTOMATIS → putar s/d target habis (aman restart — done dibaca dari artefak lama); 0 = dry-run penuh seperti biasa")
 	flag.Parse()
 
 	db, err := sql.Open("sqlite", *dbPath)
@@ -104,6 +103,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("GAGAL -journal: %v", err)
 	}
+	if *batch > 0 {
+		// Mode production R1: putaran → apply → lanjut s/d habis (batch.go).
+		if err := runBatched(db, *phase, *batch, *out, subset, *delay, *pagu); err != nil {
+			log.Fatalf("GAGAL batch: %v", err)
+		}
+		return
+	}
 	targets, err := loadTargets(db, *phase, subset)
 	if err != nil {
 		log.Fatalf("GAGAL load target: %v", err)
@@ -114,9 +120,7 @@ func main() {
 		return
 	}
 
-	p := &prober{c: garuda.NewClient("oaprobe",
-		"sinta-scraper/1.0 (+https://github.com/gerrymoeis/sinta_scraper; polite OA access probe)",
-		*delay, *delay), pagu: *pagu}
+	p := &prober{c: newProbeClient(*delay), pagu: *pagu}
 
 	results := make([]res, 0, len(targets))
 	for i := range targets {
