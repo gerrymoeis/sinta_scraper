@@ -54,10 +54,11 @@ func (p *prober) get(u string) ([]byte, int, string, error) {
 	p.gets++
 	if p.waf {
 		// Fase-2b: jalur Get = std → 403/468 → hybrid (tls + BrowserSolve)
-		// → retry 1×. Final URL dikosongkan (Get tak mengembalikannya —
-		// jujur; pointer relatif di-resolve against t.url).
-		b, st, err := p.c.Get(u, "")
-		return b, st, "", err
+		// → retry 1×. Final URL dipakai utk resolve pointer relatif: badan
+		// datang dari HOST TUJUAN (bukan doi.org — perbaikan G-f doc 44 §5),
+		// jadi resolve terhadap doi.org akan salah sasaran (#1 Validitas).
+		b, st, final, err := p.c.GetFinal(u, "")
+		return b, st, final, err
 	}
 	return p.c.GetPlain(u, "")
 }

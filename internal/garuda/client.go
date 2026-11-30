@@ -42,62 +42,86 @@ func NewClient(stage, userAgent string, minDelay, maxDelay time.Duration) *Clien
 
 // stdGet = satu GET jalur riset (UA proyek; metrics dicatat MetricsTransport
 // di dalam sinta.NewHTTPClient). Mengembalikan body, status (0 = gagal
-// jaringan), dan error jaringan/baca-body saja — klasifikasi status ada di Get.
-func (c *Client) stdGet(rawURL, referer string) ([]byte, int, error) {
+// jaringan), URL final setelah redirect, dan error jaringan/baca-body saja —
+// klasifikasi status ada di get.
+func (c *Client) stdGet(rawURL, referer string) ([]byte, int, string, error) {
 	req, err := sinta.NewGET(rawURL, c.ua, referer)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	defer resp.Body.Close()
+	final := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		final = resp.Request.URL.String()
+	}
 	body, rerr := io.ReadAll(resp.Body)
 	if rerr != nil {
-		return nil, resp.StatusCode, fmt.Errorf("baca body: %w", rerr)
+		return nil, resp.StatusCode, final, fmt.Errorf("baca body: %w", rerr)
 	}
-	return body, resp.StatusCode, nil
+	return body, resp.StatusCode, final, nil
 }
 
 // hybridGet = fallback anti-WAF (tls-client + solver). Metrics dicatat di
-// sini karena jalur ini tidak lewat MetricsTransport.
-func (c *Client) hybridGet(rawURL, referer string) (int, []byte, error) {
+// sini karena jalur ini tidak lewat MetricsTransport. final = URL tujuan
+// akhir rantai redirect (kunci perbaikan G-f — doc 44 §5).
+func (c *Client) hybridGet(rawURL, referer string) (int, []byte, string, error) {
 	start := time.Now()
-	status, body, err := c.hyb.Fetch(rawURL, referer)
+	status, body, final, err := c.hyb.Fetch(rawURL, referer)
 	metrics.Default.Record(c.stage, time.Since(start), status, len(body))
-	return status, body, err
+	return status, body, final, err
 }
 
-// Get melakukan GET penuh: limiter → std GET → retry bila jaringan/429/5xx.
+// Get = GET penuh (lihat get) — tanda tangan lama dipertahankan utk 15+
+// pemanggil (harvest/stage/licfix/e4–e8); final URL dibuang di sini.
+func (c *Client) Get(rawURL, referer string) ([]byte, int, error) {
+	b, st, _, err := c.get(rawURL, referer)
+	return b, st, err
+}
+
+// GetFinal = GET penuh dgn URL FINAL setelah redirect. Dipakai oaprobe:
+// badan respons diambil dari host tujuan, jadi pointer relatif wajib
+// di-resolve terhadap host final — bukan URL mentah (doi.org) — supaya tes
+// PDF tak salah sasaran (#1 Validitas).
+func (c *Client) GetFinal(rawURL, referer string) ([]byte, int, string, error) {
+	return c.get(rawURL, referer)
+}
+
+// get = inti GET penuh: limiter → std GET → retry bila jaringan/429/5xx.
 // Balasan 403 ATAU 468 (SafeLine — statusWAF468) dicoba sekali lewat jalur
 // hybrid (doc 35; 468 = fase-2b approve 28 Nov); gagal solve/challenge =
 // terminal (tidak di-backoff — bukan gangguan jaringan).
 // Status non-200 selain 403/468/429/5xx TIDAK diretry (langsung dilaporkan —
 // jujur utk probe/E1).
-func (c *Client) Get(rawURL, referer string) ([]byte, int, error) {
+func (c *Client) get(rawURL, referer string) ([]byte, int, string, error) {
 	var lastErr error
 	var status int
+	final := ""
 	for attempt := 0; ; attempt++ {
 		c.limiter.Wait()
-		body, st, err := c.stdGet(rawURL, referer)
+		body, st, sf, err := c.stdGet(rawURL, referer)
 		status = st
+		final = sf
 
 		if err == nil && (st == http.StatusForbidden || st == statusWAF468) {
 			// Fallback anti-WAF (approve user 4 Okt 2026 — doc 35; 468 28 Nov).
-			hs, hb, herr := c.hybridGet(rawURL, referer)
+			hs, hb, hf, herr := c.hybridGet(rawURL, referer)
 			status = hs
+			final = hf
 			switch {
 			case herr != nil && (hs == http.StatusForbidden || hs == statusWAF468):
-				return nil, hs, herr // solver gagal / masih challenge → terminal
+				return nil, hs, final, herr // solver gagal / masih challenge → terminal
 			case herr != nil:
 				err = herr // jaringan → jatuh ke backoff di bawah
 			case hs == http.StatusOK:
-				return hb, hs, nil
+				return hb, hs, final, nil
 			case hs == http.StatusTooManyRequests || hs >= 500:
 				err = fmt.Errorf("GET %s (hybrid): status %d", rawURL, hs)
 			default:
-				return nil, hs, fmt.Errorf("GET %s (hybrid): status %d", rawURL, hs)
+				return nil, hs, final, fmt.Errorf("GET %s (hybrid): status %d", rawURL, hs)
 			}
 		}
 
@@ -105,14 +129,14 @@ func (c *Client) Get(rawURL, referer string) ([]byte, int, error) {
 		case err != nil:
 			lastErr = err
 		case st == http.StatusOK:
-			return body, st, nil
+			return body, st, final, nil
 		case st == http.StatusTooManyRequests || st >= 500:
 			lastErr = fmt.Errorf("GET %s: status %d", rawURL, st)
 		default: // 404/dll. — bukan kandidat retry
-			return nil, st, fmt.Errorf("GET %s: status %d", rawURL, st)
+			return nil, st, final, fmt.Errorf("GET %s: status %d", rawURL, st)
 		}
 		if attempt >= len(c.backoffs) {
-			return nil, status, fmt.Errorf("GET %s: habis retry: %w", rawURL, lastErr)
+			return nil, status, final, fmt.Errorf("GET %s: habis retry: %w", rawURL, lastErr)
 		}
 		time.Sleep(c.backoffs[attempt])
 	}

@@ -17,6 +17,7 @@ package garuda
 // — integrasi ke Hybrid = satu baris bila probe menang.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -26,10 +27,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/network"
+	cdpruntime "github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 	remote "github.com/chromedp/chromedp/remote"
 )
@@ -252,6 +255,291 @@ func BrowserSolve(rawURL string) (string, string, error) {
 	return cookie, ua, nil
 }
 
+// settleWait = jeda tenang setelah halaman dinyatakan bersih (mirror
+// solve_cf.py: settle 1,5 dtk sebelum membaca cookie/body final).
+const settleWait = 1500 * time.Millisecond
+
+// docResp = 1 tangkapan respons dokumen utama (CDP Network.responseReceived).
+type docResp struct {
+	id     network.RequestID
+	status int
+	url    string
+	mime   string
+}
+
+// matikanRuntimeConsole = matikan domain Runtime CDP (runtime.Disable).
+//
+// PERLU KELAS SafeLine 468 (fakta 29 Nov 2026 — lihat belajar/current/44 §5):
+// chromedp memanggil runtime.Enable (chromedp.go:580) → Chrome WAJIB
+// menserialisasi argumen console.* ke event Runtime.consoleAPICalled →
+// console.table(50 objek × 500 key) melonjak dari 0.3 ms jadi 34-45 ms →
+// performanceChecker milik devtools-detector AEPKILL
+// (tablePrintTime > maxPrintTime*10) = TRUE → DevtoolsDetector broadcast
+// isOpen → check-27 skor 100 → guard O().score>=100 → "Debugging Detected".
+// Terukur: Chrome TANPA CDP (visible) table 0.3 vs log 0.1 = false; dengan
+// CDP table 45.4 vs log 0.4 = true. Jadi FALSE POSITIVE akibat alat kita
+// sendiri — DevTools memang tak terbuka.
+//
+// Setelah dimatikan: console.table kembali 0.1 ms (secepat browser biasa) →
+// skor <100 → verify lolos (terbukti bodysmoke: judul artikel asli, tanpa
+// "Debugging Detected").
+//
+// WAJIB dipanggil SESUDAH dokumen terbentuk: runtime.Enable chromedp terjadi
+// saat attachTarget, dan executionContextCreated dokumen hanya tercatat selama
+// Runtime aktif → bila dimatikan SEBELUM navigasi, execContexts kosong →
+// ensureFrame() gagal → chromedp.Click timeout (teruji 29 Nov).
+// Setelah dokumen jadi, mematikan Runtime TIDAK menghapus map execContexts
+// (event berhenti, isi map tetap) → Click tetap jalan. Evaluate tetap aman
+// karena chromedp tak mengisi ExecutionContextID (eval.go) → pakai context
+// default. Network domain terpisah → event & GetResponseBody tetap jalan.
+func matikanRuntimeConsole(ctx context.Context, t *chromedp.Target) error {
+	_, err := cdp.Call(ctx, t, cdpruntime.Disable, cdp.Empty{})
+	return err
+}
+
+// masihChallenge = body masih halaman ujian SafeLine, BUKAN artikel.
+// Penanda: <title id="slg-title"> (ada di HTML statis halaman challenge) dan
+// #slg-box (dibuat challenge.js) — keduanya tak ada di halaman artikel OJS.
+//
+// PERLU karena navigasi terakhir ke artikel TANPA event Network.responseReceived
+// (teramati 29 Nov: sesudah verify, reload ke artikel tak mengirim event
+// Document → `doc` menunjuk halaman decrypt basi → body CDP = challenge walau
+// DOM sudah artikel). Pada titik ready, DOM sudah terbukti bersih (title
+// terisi & #slg-box hilang) → body DOM dipakai sbg gantinya.
+func masihChallenge(b []byte) bool {
+	return bytes.Contains(b, []byte(`id="slg-title"`)) ||
+		bytes.Contains(b, []byte(`id="slg-box"`)) ||
+		bytes.Contains(b, []byte("Dynamic Decrypting"))
+}
+
+// BrowserBody = GET 1 URL PENUH lewat browser bawaan-OS, lalu membaca ISI
+// RESPON DOKUMEN ASLI via CDP → (status, body, URL final).
+//
+// Dipakai Hybrid sbg LANGKAH TERAKHIR bila HTTP+cookie tetap challenge —
+// kelas SafeLine 468 (fakta 29 Nov): sl-session sudah ada SEBELUM solve jadi
+// BrowserSolve cepat kembali dgn cookie mentah → confirm 468 terus. Beda dgn
+// BrowserSolve, fungsi ini TIDAK berhenti saat cookie ada; ia menunggu judul
+// halaman benar-benar bersih (challenge.js SafeLine location.reload() setelah
+// solve → dokumen BARU = halaman asli), baru membaca body via
+// network.GetResponseBody (bytes apa adanya — HTML maupun %PDF).
+//
+// SafeLine mode "Confirm You Are Human" menunggu KLIK pada #sl-check (elemen
+// dibuat challenge.js — tak ada di HTML mentah; fakta bodysmoke 29 Nov: judul
+// kosong 45 dtk). Klik memakai chromedp.Click = mouse event CDP ASLI
+// (mouseMoved/Pressed/Released → isTrusted=true; challenge.js punya
+// isTrustedInputEvent) dgn cooldown, bukan .click() sintetis JS.
+//
+// Jujur bila gagal: body CDP ter-evict → pakai DOM dgn STATUS jaringan
+// (bukan mengarang 200); tak ada tangkapan dokumen → error.
+func BrowserBody(rawURL string) (int, []byte, string, error) {
+	exe, err := FindBrowser()
+	if err != nil {
+		return 0, nil, "", err
+	}
+	allocOpts, err := otiAllocOpts(exe)
+	if err != nil {
+		return 0, nil, "", err
+	}
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(), allocOpts...)
+	defer cancelAlloc()
+	browserCtx, cancelBrowser := chromedp.NewContext(allocCtx)
+	defer cancelBrowser()
+	ctx, cancel := context.WithTimeout(browserCtx, solveTimeout)
+	defer cancel()
+
+	// Langganan event SEBELUM navigasi — dok. chromedp v0.19: "subscription
+	// starts when Events returns" (pengganti ListenTarget) sehingga tangkapan
+	// Network.responseReceived pertama tak kelewat.
+	events := chromedp.Events(ctx, network.ResponseReceived)
+	// Diagnosa (SINTA_OTI_DIAG): konsol browser — menunjukkan kenapa challenge
+	// tak pernah selesai (script gagal dimuat / verify ditolak / dsb).
+	if os.Getenv("SINTA_OTI_DIAG") != "" {
+		msgs := chromedp.Console(ctx)
+		go func() {
+			for m, err := range msgs {
+				if err != nil {
+					return
+				}
+				fmt.Fprintf(os.Stderr, "oticonsole %s: %.300s\n", m.Type, m.Text)
+			}
+		}()
+	}
+	var (
+		mu  sync.Mutex
+		doc *docResp // respons dokumen TERAKHIR (post-reload = halaman asli)
+	)
+	go func() {
+		for ev, err := range events {
+			if err != nil {
+				if os.Getenv("SINTA_OTI_DIAG") != "" {
+					fmt.Fprintf(os.Stderr, "otidiag events EXIT: %v\n", err)
+				}
+				return
+			}
+			if ev.Type != network.ResourceTypeDocument || ev.Response == nil {
+				continue
+			}
+			if u := ev.Response.URL; u == "" || u == "about:blank" {
+				continue
+			}
+			mu.Lock()
+			doc = &docResp{id: ev.RequestID, status: int(ev.Response.Status), url: ev.Response.URL, mime: ev.Response.MimeType}
+			d := doc
+			mu.Unlock()
+			if os.Getenv("SINTA_OTI_DIAG") != "" {
+				fmt.Fprintf(os.Stderr, "otidiag doc-update status=%d mime=%s url=%.100s\n", d.status, d.mime, d.url)
+			}
+		}
+	}()
+
+	// Network.enable wajib sebelum Navigate — tanpa itu event tak dikirim.
+	enable := chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+		_, err := cdp.Call(ctx, t, network.Enable, network.EnableParams{})
+		return err
+	})
+
+	var (
+		st    int
+		body  []byte
+		final string
+		title string
+	)
+	cleanAt := time.Time{}   // kapan halaman terakhir dinyatakan bersih
+	lastClick := time.Time{} // cooldown klik #sl-check (SafeLine)
+	rtOff := false           // Runtime CDP sudah dimatikan? (sekali saja)
+	tick := 0
+	diag := os.Getenv("SINTA_OTI_DIAG") != ""
+	wait := chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+		for {
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("baca body timeout %s — judul terakhir: %q", err, title)
+			}
+			tick++
+			// Matikan domain Runtime CDP TEPAT SEKALI, di iterasi pertama.
+			// Tanpa ini performanceChecker devtools-detector melihat
+			// console.table lambat (45 ms vs 0.1 ms) → skor 100 → verify
+			// SafeLine selalu "Debugging Detected" (lihat matikanRuntimeConsole).
+			// Aman di sini: Navigate sudah menunggu load → executionContextCreated
+			// dokumen sudah tercatat → map execContexts terisi → Click nanti jalan.
+			if !rtOff {
+				if err := matikanRuntimeConsole(ctx, t); err == nil {
+					rtOff = true
+					// Tahan klik pertama: detect loop (500 ms) butuh 1-2 putaran
+					// dgn console cepat agar skor turun <100 sebelum #sl-check diklik.
+					lastClick = time.Now()
+					if diag {
+						fmt.Fprintf(os.Stderr, "otidiag runtime.disable (performanceChecker netral) t=%ds\n", tick*400/1000)
+					}
+				} else if diag {
+					fmt.Fprintf(os.Stderr, "otidiag runtime.disable GAGAL: %v\n", err)
+				}
+			}
+			if s, terr := chromedp.Evaluate[string](`document.title`)(ctx, t); terr == nil {
+				title = s
+			}
+			// Panel challenge SafeLine (#slg-box) = penanda "masih di halaman
+			// ujian" — cookie TIDAK dipakai sbg penanda (sl-session sudah ada
+			// sebelum solve; itulah akar kegagalan otismoke utk kelas ini).
+			slg := false
+			if b, berr := chromedp.Evaluate[bool](`!!document.getElementById("slg-box")`)(ctx, t); berr == nil {
+				slg = b
+			}
+			// SafeLine "Confirm You Are Human": panel terbuka tapi TAK pernah
+			// selesai sendiri — tombol #sl-check (dibuat challenge.js) menunggu
+			// klik manusia. Klik sekali dgn cooldown 4 dtk (verify → reload
+			// ~2-3 dtk; bila gagal tombol "Confirm" muncul lagi → klik ulang).
+			if slg && time.Since(lastClick) >= 4*time.Second {
+				if vis, verr := chromedp.Evaluate[bool](`(function(){var b=document.getElementById("sl-check");return !!b&&b.offsetParent!==null})()`)(ctx, t); verr == nil && vis {
+					if _, cerr := chromedp.Click("#sl-check")(ctx, t); cerr == nil {
+						lastClick = time.Now()
+						if diag {
+							fmt.Fprintf(os.Stderr, "otidiag klik #sl-check t=%ds\n", tick*400/1000)
+						}
+					} else if diag {
+						fmt.Fprintf(os.Stderr, "otidiag klik #sl-check GAGAL: %v\n", cerr)
+					}
+				}
+			}
+			ready := title != "" && !slg && !strings.Contains(strings.ToLower(title), "just a moment")
+			if ready {
+				if cleanAt.IsZero() {
+					cleanAt = time.Now()
+				}
+				if time.Since(cleanAt) >= settleWait {
+					mu.Lock()
+					d := doc
+					mu.Unlock()
+					if d == nil {
+						return fmt.Errorf("baca body: tangkapan respons dokumen kosong (Network.enable?)")
+					}
+					res, gerr := cdp.Call(ctx, t, network.GetResponseBody, network.GetResponseBodyParams{RequestID: d.id})
+					if gerr == nil && len(res.Body) > 0 && !masihChallenge(res.Body) {
+						st, body, final = d.status, res.Body, d.url
+						return nil
+					}
+					// Body CDP ter-evict ATAU masih halaman challenge basi
+					// (navigasi akhir tanpa event → lihat masihChallenge) →
+					// ambil DOM yang pada titik ready sudah = artikel.
+					// Status tetap milik jaringan (tak dikarang).
+					html, herr := chromedp.Evaluate[string](`document.documentElement.outerHTML`)(ctx, t)
+					if herr != nil || html == "" {
+						return fmt.Errorf("baca body: CDP (%v) & DOM (%v) sama-sama gagal", gerr, herr)
+					}
+					st, body, final = d.status, []byte(html), d.url
+					if diag {
+						fmt.Fprintf(os.Stderr, "otidiag body-CDP dipakai? err=%v challenge=%v → DOM %d B\n",
+							gerr, gerr == nil && masihChallenge(res.Body), len(html))
+					}
+					return nil
+				}
+			} else {
+				cleanAt = time.Time{}
+			}
+			if diag && tick%15 == 0 {
+				probe, _ := chromedp.Evaluate[string](`JSON.stringify({rs:document.readyState,sc:document.scripts.length,safe:(typeof window.SafeLineChallenge),txt:((document.body&&document.body.innerText)||"").replace(/\s+/g," ").slice(0,140)})`)(ctx, t)
+				// SKORP: ukur tiap check challenge.js (score>=100 = on-debug).
+				skorp, _ := chromedp.Evaluate[string](`JSON.stringify({
+					attrWebdriver: !!document.documentElement.getAttribute("webdriver"),
+					attrSelenium: !!document.documentElement.getAttribute("selenium"),
+					attrDriver: !!document.documentElement.getAttribute("driver"),
+					navWebdriver: !!navigator.webdriver,
+					winWebdriver: !!window.webdriver,
+					cdcCount: Object.getOwnPropertyNames(window).filter(function(e){return /^([a-z]){3}_.*_(Array|Promise|Symbol|JSON|Object|Proxy)$/.test(e)}).length,
+					sequentum: (window.external&&window.external.toString&&window.external.toString().indexOf("Sequentum")>=0),
+					chromeObj: !!window.chrome,
+					loadTimes: !!(window.chrome&&window.chrome.loadTimes),
+					runtime: !!(window.chrome&&window.chrome.runtime),
+					notif: (typeof window.Notification),
+					plugins: (navigator.plugins?navigator.plugins.length:-1),
+					ua: navigator.userAgent
+				})`)(ctx, t)
+				fmt.Fprintf(os.Stderr, "otidiag body t=%ds title=%q slg=%v %s\n", tick*400/1000, title, slg, probe)
+				fmt.Fprintf(os.Stderr, "otiskor %s\n", skorp)
+			}
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("baca body timeout %s — judul terakhir: %q", ctx.Err(), title)
+			case <-time.After(400 * time.Millisecond):
+			}
+		}
+	})
+
+	if err := chromedp.Do(ctx, enable, chromedp.Navigate(rawURL), wait); err != nil {
+		return 0, nil, "", err
+	}
+	if diag {
+		fmt.Fprintf(os.Stderr, "otidiag body OK status=%d mime=%s final=%s title=%q %d B\n", st, func() string {
+			mu.Lock()
+			defer mu.Unlock()
+			if doc == nil {
+				return "?"
+			}
+			return doc.mime
+		}(), final, title, len(body))
+	}
+	return st, body, final, nil
+}
+
 // joinCookies = saring cookie milik host target → string header Cookie.
 // Domain ".joiv.org" (titik depan) match "joiv.org"; cookie host lain dibuang.
 func joinCookies(cks []*network.Cookie, host string) string {
@@ -274,7 +562,8 @@ func WAFConfirm(rawURL, cookie, ua string) (int, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	return f.get(rawURL, DefaultReferer, ua, cookie)
+	st, body, _, err := f.get(rawURL, DefaultReferer, ua, cookie)
+	return st, body, err
 }
 
 // kontrak: BrowserSolve drop-in pengganti runSolver bila probe menang.

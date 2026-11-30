@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	fhttp "github.com/bogdanfinn/fhttp"
+
 	"sinta-scraper/internal/sinta"
 )
 
@@ -20,24 +22,52 @@ type fakeFetch struct {
 	mu    sync.Mutex
 	steps []fetchStep
 	calls []string // "ua|cookie" tiap panggilan
+	urls  []string // URL target tiap panggilan (bukti kita GET ke host final)
 }
 
 type fetchStep struct {
-	st   int
-	body string
-	err  error
+	st    int
+	body  string
+	final string // URL final hasil redirect; "" = tanpa redirect (final = rawURL)
+	err   error
 }
 
-func (f *fakeFetch) get(rawURL, referer, ua, cookie string) (int, []byte, error) {
+func (f *fakeFetch) get(rawURL, referer, ua, cookie string) (int, []byte, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, ua+"|"+cookie)
+	f.urls = append(f.urls, rawURL)
 	i := len(f.calls) - 1
 	if i >= len(f.steps) {
 		i = len(f.steps) - 1
 	}
 	s := f.steps[i]
-	return s.st, []byte(s.body), s.err
+	final := s.final
+	if final == "" {
+		final = rawURL
+	}
+	return s.st, []byte(s.body), final, s.err
+}
+
+// fakeBody = bodyFetcher buatan (TANPA browser di test) — mencatat URL yg dibaca.
+type fakeBody struct {
+	mu    sync.Mutex
+	calls []string
+	st    int
+	body  string
+	final string
+	err   error
+}
+
+func (b *fakeBody) run(rawURL string) (int, []byte, string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, rawURL)
+	final := b.final
+	if final == "" {
+		final = rawURL
+	}
+	return b.st, []byte(b.body), final, b.err
 }
 
 type fakeSolver struct {
@@ -61,6 +91,7 @@ func newTestHybrid(f *fakeFetch, s *fakeSolver) *Hybrid {
 	h := NewHybrid()
 	h.fetch = f
 	h.solve = s.run
+	h.body = (&fakeBody{}).run // TANPA browser di test
 	return h
 }
 
@@ -139,7 +170,7 @@ func TestFetchSolveRetry(t *testing.T) {
 	s := &fakeSolver{cookie: "cf_clearance=z", ua: "Chrome/154-ua"}
 	h := newTestHybrid(f, s)
 
-	st, body, err := h.Fetch("https://joiv.org/index.php/joiv", DefaultReferer)
+	st, body, _, err := h.Fetch("https://joiv.org/index.php/joiv", DefaultReferer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +205,7 @@ func TestFetchCookieMatiResolve(t *testing.T) {
 	h := newTestHybrid(f, s)
 	h.cache["joiv.org"] = hostCred{cookie: "cf_clearance=mati", ua: "Chrome/154-ua"}
 
-	st, _, err := h.Fetch("https://joiv.org/x", "")
+	st, _, _, err := h.Fetch("https://joiv.org/x", "")
 	if err != nil || st != 200 {
 		t.Fatalf("st=%d err=%v", st, err)
 	}
@@ -195,7 +226,7 @@ func TestFetch403TanpaMarkerTanpaSolve(t *testing.T) {
 	s := &fakeSolver{}
 	h := newTestHybrid(f, s)
 
-	st, _, err := h.Fetch("https://x.org/a", "")
+	st, _, _, err := h.Fetch("https://x.org/a", "")
 	if err != nil || st != 403 {
 		t.Fatalf("st=%d err=%v", st, err)
 	}
@@ -213,7 +244,7 @@ func TestFetchLangsung200(t *testing.T) {
 	s := &fakeSolver{}
 	h := newTestHybrid(f, s)
 
-	st, body, err := h.Fetch("https://jtrolis.ub.ac.id/x", "ref")
+	st, body, _, err := h.Fetch("https://jtrolis.ub.ac.id/x", "ref")
 	if err != nil || st != 200 || string(body) != "halo" {
 		t.Fatalf("st=%d body=%q err=%v", st, body, err)
 	}
@@ -231,7 +262,7 @@ func TestFetchSolverGagal(t *testing.T) {
 	s := &fakeSolver{err: errors.New("nodriver tak terpasang")}
 	h := newTestHybrid(f, s)
 
-	st, _, err := h.Fetch("https://joiv.org/x", "")
+	st, _, _, err := h.Fetch("https://joiv.org/x", "")
 	if st != 403 {
 		t.Fatalf("st=%d, want 403", st)
 	}
@@ -250,12 +281,142 @@ func TestFetchTransportError(t *testing.T) {
 	s := &fakeSolver{}
 	h := newTestHybrid(f, s)
 
-	_, _, err := h.Fetch("https://x.org/", "")
+	_, _, _, err := h.Fetch("https://x.org/", "")
 	if err == nil || !strings.Contains(err.Error(), "connection reset") {
 		t.Fatalf("err=%v", err)
 	}
 	if s.calls != 0 {
 		t.Errorf("solve calls=%d, want 0", s.calls)
+	}
+}
+
+// ---------- perbaikan G-f (doc 44 §5): subjek = HOST FINAL ----------
+
+// Challenge datang dari host TUJUAN hasil redirect → solve & retry HARUS ke
+// URL final (joinCookies menyaring dgn host final), cache di bawah host final.
+func TestFetchSolveDiHostFinal(t *testing.T) {
+	const doi = "https://doi.org/10.62527/joiv.10.5.4482"
+	const tujuan = "https://joiv.org/index.php/joiv/article/view/4482"
+	f := &fakeFetch{steps: []fetchStep{
+		{st: 403, body: "<title>Just a moment...</title>", final: tujuan},
+		{st: 200, body: "HALAMAN-JOIV"},
+	}}
+	s := &fakeSolver{cookie: "cf_clearance=z", ua: "Chrome/154-ua"}
+	h := newTestHybrid(f, s)
+
+	st, body, _, err := h.Fetch(doi, DefaultReferer)
+	if err != nil || st != 200 || string(body) != "HALAMAN-JOIV" {
+		t.Fatalf("st=%d body=%q err=%v", st, body, err)
+	}
+	if s.lastURL != tujuan {
+		t.Errorf("solve dilakukan di %q, want URL TUJUAN %q", s.lastURL, tujuan)
+	}
+	if len(f.urls) != 2 || f.urls[1] != tujuan {
+		t.Errorf("retry target = %v, want kedua-keduanya ke %q", f.urls, tujuan)
+	}
+	if got := h.cache["joiv.org"]; got.cookie != "cf_clearance=z" {
+		t.Errorf("cache[ joiv.org ] = %+v, want cookie solver", got)
+	}
+	if _, ok := h.cache["doi.org"]; ok {
+		t.Errorf("doi.org TIDAK boleh jadi kunci cache (host bukan pemilik cookie)")
+	}
+}
+
+// Kredensial host final sudah di-cache (oleh artikel lain) → dipakai langsung
+// tanpa solve — inilah efisiensi "1 solve / host, bukan 1 / artikel".
+func TestFetchPakaiCacheHostFinal(t *testing.T) {
+	const doi = "https://doi.org/10.18517/ijaseit.14.3.1"
+	const tujuan = "https://ijaseit.insightsociety.org/index.php/ijaseit/article/view/14338"
+	f := &fakeFetch{steps: []fetchStep{
+		{st: 403, body: "Just a moment...", final: tujuan},
+		{st: 200, body: "OK-FINAL"},
+	}}
+	s := &fakeSolver{}
+	h := newTestHybrid(f, s)
+	h.cache["ijaseit.insightsociety.org"] = hostCred{cookie: "cf_clearance=ada", ua: "Chrome/154-ua"}
+
+	st, body, _, err := h.Fetch(doi, "")
+	if err != nil || st != 200 || string(body) != "OK-FINAL" {
+		t.Fatalf("st=%d body=%q err=%v", st, body, err)
+	}
+	if s.calls != 0 || h.Solves() != 0 {
+		t.Errorf("solve calls=%d, want 0 (kredensial host final sudah ada)", s.calls)
+	}
+	if f.calls[1] != "Chrome/154-ua|cf_clearance=ada" {
+		t.Errorf("retry = %q, want cookie+UA host final", f.calls[1])
+	}
+	if f.urls[1] != tujuan {
+		t.Errorf("retry ke %q, want %q", f.urls[1], tujuan)
+	}
+}
+
+// Retry SETELAH solve masih challenge (kelas SafeLine 468) → host ditandai
+// dead + isi halaman dibaca langsung dari browser.
+func TestFetchConfirmMasihChallengeKeBrowser(t *testing.T) {
+	const tujuan = "https://jpm.ejournal.unsri.ac.id/index.php/jpm/article/view/2005"
+	f := &fakeFetch{steps: []fetchStep{
+		{st: statusWAF468, body: "SafeLine challenge"},
+		{st: statusWAF468, body: "SafeLine challenge"},
+	}}
+	s := &fakeSolver{cookie: "sl-session=x", ua: "Chrome/154-ua"}
+	b := &fakeBody{st: 200, body: "HALAMAN-ASLI-DARI-BROWSER"}
+	h := NewHybrid()
+	h.fetch, h.solve, h.body = f, s.run, b.run
+
+	st, body, _, err := h.Fetch(tujuan, "")
+	if err != nil || st != 200 || string(body) != "HALAMAN-ASLI-DARI-BROWSER" {
+		t.Fatalf("st=%d body=%q err=%v", st, body, err)
+	}
+	if len(b.calls) != 1 || b.calls[0] != tujuan {
+		t.Errorf("browser membaca %v, want [%s]", b.calls, tujuan)
+	}
+	if !h.dead["jpm.ejournal.unsri.ac.id"] {
+		t.Errorf("host belum ditandai dead")
+	}
+	if len(f.calls) != 2 {
+		t.Errorf("fetch calls=%d, want 2 (tak ada GET ke-3 setelah browser)", len(f.calls))
+	}
+}
+
+// Host sudah dead → artikel berikutnya LANGSUNG jalur browser (tanpa GET +
+// tanpa solve) — hemat utk kelas yg HTTP-nya memang tak menembus.
+func TestFetchHostDeadLangsungBrowser(t *testing.T) {
+	const tujuan = "https://jpm.ejournal.unsri.ac.id/index.php/jpm/article/view/2006"
+	f := &fakeFetch{}
+	s := &fakeSolver{}
+	b := &fakeBody{st: 200, body: "BROWSER-LANGSUNG"}
+	h := NewHybrid()
+	h.fetch, h.solve, h.body = f, s.run, b.run
+	h.dead["jpm.ejournal.unsri.ac.id"] = true
+
+	st, body, _, err := h.Fetch(tujuan, "")
+	if err != nil || st != 200 || string(body) != "BROWSER-LANGSUNG" {
+		t.Fatalf("st=%d body=%q err=%v", st, body, err)
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("fetch calls=%d, want 0 (host dead — tanpa HTTP)", len(f.calls))
+	}
+	if s.calls != 0 {
+		t.Errorf("solve calls=%d, want 0", s.calls)
+	}
+	if len(b.calls) != 1 {
+		t.Errorf("browser calls=%d, want 1", len(b.calls))
+	}
+}
+
+// finalURL = pembaca URL hop terakhir dari resp.Request (bukti mekanisme yg
+// dipakai tlsFetcher — bila transport tak menyediakan → "" = perilaku lama).
+func TestFinalURLHelper(t *testing.T) {
+	if got := finalURL(nil); got != "" {
+		t.Errorf("finalURL(nil) = %q, want \"\"", got)
+	}
+	req, err := fhttp.NewRequest("GET", "https://joiv.org/index.php/joiv", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := &fhttp.Response{Request: req}
+	if got := finalURL(resp); got != "https://joiv.org/index.php/joiv" {
+		t.Errorf("finalURL = %q", got)
 	}
 }
 
@@ -422,11 +583,64 @@ func TestTLSFetcherCleartextHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTLSFetcher: %v", err)
 	}
-	st, body, err := f.get(srv.URL, "", chromeUA, "")
+	st, body, _, err := f.get(srv.URL, "", chromeUA, "")
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
 	if st != http.StatusForbidden || string(body) != "Forbidden" {
 		t.Errorf("st=%d body=%q, want 403 Forbidden", st, body)
+	}
+}
+
+// tlsFetcher wajib melaporkan URL FINAL hasil redirect — inilah bahan baku
+// perbaikan G-f (Fetch menetapkan host tujuan sbg subjek). Tanpa request
+// tambahan: transport sudah mengikuti redirect & menaruh hop terakhir di
+// resp.Request.
+func TestTLSFetcherFinalURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/doi" {
+			http.Redirect(w, r, "/tujuan", http.StatusFound)
+			return
+		}
+		fmt.Fprint(w, "TUJUAN")
+	}))
+	defer srv.Close()
+
+	f, err := newTLSFetcher()
+	if err != nil {
+		t.Fatalf("newTLSFetcher: %v", err)
+	}
+	st, body, final, err := f.get(srv.URL+"/doi", "", chromeUA, "")
+	if err != nil || st != 200 || string(body) != "TUJUAN" {
+		t.Fatalf("st=%d body=%q err=%v", st, body, err)
+	}
+	if want := srv.URL + "/tujuan"; final != want {
+		t.Errorf("final=%q, want %q", final, want)
+	}
+}
+
+// GetFinal (dipakai oaprobe) harus mengembalikan URL final utk resolve pointer
+// relatif — Get lama tetap membuangnya (tanda tangan 15+ pemanggil tak berubah).
+func TestGetFinalIkutiRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/doi" {
+			http.Redirect(w, r, "/artikel", http.StatusFound)
+			return
+		}
+		fmt.Fprint(w, "isi")
+	}))
+	defer srv.Close()
+
+	c := newTestClient(newTestHybrid(&fakeFetch{}, &fakeSolver{}), http.DefaultTransport)
+	_, st, final, err := c.GetFinal(srv.URL+"/doi", "")
+	if err != nil || st != 200 {
+		t.Fatalf("st=%d err=%v", st, err)
+	}
+	if want := srv.URL + "/artikel"; final != want {
+		t.Errorf("final=%q, want %q", final, want)
+	}
+	// Get lama: tanda tangan 3 nilai tetap, final dibuang.
+	if _, _, err := c.Get(srv.URL+"/doi", ""); err != nil {
+		t.Errorf("Get: %v", err)
 	}
 }

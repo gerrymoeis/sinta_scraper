@@ -74,6 +74,7 @@ func main() {
 	e6DB2 := flag.String("e6-db2", "data/stage1/vdac-l1-r23-kumulatif.db", "db sumber sampel silang-rank S2/S3 utk E6 (read-only)")
 	wafsmoke := flag.String("wafsmoke", "", "validasi integrasi hybrid (doc 35): GET 1 URL penuh lewat Client.Get — jalur std + fallback 403")
 	otismoke := flag.String("otismoke", "", "probe A solver murni-Go: solve challenge via browser bawaan-OS + 1 GET konfirmasi tls-client")
+	bodysmoke := flag.String("bodysmoke", "", "baca isi 1 URL langsung dari browser (BrowserBody) — status+body jujur via CDP, utk kelas yg HTTP-nya tetap challenge")
 	e7a := flag.Bool("e7a", false, "E7a: dry-run aturan merge 4 lapis 10 jurnal (doc 30 §14.6) - read-only, nol GET, nol tulis db")
 	e7b := flag.Bool("e7b", false, "E7b: sinkronisasi journals (fill subject 129 + overwrite garuda_url 9, backup+provenance+verifikasi) - TULIS, nol GET")
 	e7c := flag.Bool("e7c", false, "E7c: miss-8 multi-sumber LIVE (Crossref+OAI+view+Q3 DOAJ, Opsi A prov alt_*) - pagu 18 GET, TULIS prov")
@@ -237,6 +238,13 @@ func main() {
 		}
 		return
 	}
+	if *bodysmoke != "" {
+		if err := runBODYSmoke(*bodysmoke); err != nil {
+			fmt.Fprintf(os.Stderr, "bodysmoke GAGAL: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	flag.Usage()
 }
 
@@ -284,6 +292,51 @@ func runOTISMoke(rawURL string) error {
 	}
 	return nil
 }
+
+// runBODYSmoke = uji BrowserBody (perbaikan G-f — doc 44 §5): 1 GET penuh
+// lewat browser bawaan-OS → status + body ASLI via CDP. Dipakai utk membuktikan
+// kelas yg HTTP-nya tetap challenge (SafeLine 468) dan kelas diblokir polos
+// (UGM nginx 403) tanpa menyentuh db.
+func runBODYSmoke(rawURL string) error {
+	exe, err := garuda.FindBrowser()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("bodysmoke browser | %s\n", exe)
+	t0 := time.Now()
+	status, body, final, err := garuda.BrowserBody(rawURL)
+	ms := time.Since(t0).Milliseconds()
+	if err != nil {
+		return fmt.Errorf("BrowserBody: %w", err)
+	}
+	kind := "HTML"
+	if len(body) >= 4 && string(body[:4]) == "%PDF" {
+		kind = "PDF"
+	}
+	title := ""
+	if m := reBodyTitle.FindSubmatch(body); m != nil {
+		title = strings.TrimSpace(string(m[1]))
+	}
+	// SINTA_OTI_SAVE = path file — simpan body apa adanya utk verifikasi isi
+	// (sekali-pakai diagnosa; tanpa env → nol efek).
+	if p := os.Getenv("SINTA_OTI_SAVE"); p != "" {
+		if err := os.WriteFile(p, body, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "bodysmoke save %s: %v\n", p, err)
+		} else {
+			fmt.Printf("bodysmoke saved | %s | %d B\n", p, len(body))
+		}
+	}
+	fmt.Printf("bodysmoke OK | http=%d | %s | %d B | %d ms | final=%s | title=%.80q\n",
+		status, kind, len(body), ms, final, title)
+	if status != 200 {
+		return fmt.Errorf("http=%d (bukan 200)", status)
+	}
+	return nil
+}
+
+// reBodyTitle = <title> halaman utk cetak di bodysmoke (diagnosa, bukan
+// klasifikasi).
+var reBodyTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 // runSubjects = Q3 langkah 4–5: harvest 261 → build subject_map → harmonisasi.
 func runSubjects(dbPath, fixturesDir string, refresh bool, delayMin, delayMax time.Duration) error {

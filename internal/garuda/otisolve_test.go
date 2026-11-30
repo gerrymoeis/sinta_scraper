@@ -139,3 +139,37 @@ func TestFindBrowserErrorJelas(t *testing.T) {
 		}
 	}
 }
+
+// masihChallenge = penanda halaman ujian SafeLine. Regresi fix 29 Nov: setelah
+// verify, reload ke artikel TANPA event Network.responseReceived → body CDP
+// bisa menunjuk halaman decrypt basi — itu TIDAK boleh dilaporkan sbg artikel
+// (lihat belajar/current/44 §5).
+func TestMasihChallenge(t *testing.T) {
+	challenge := []string{
+		// HTML statis halaman challenge (title dibuat kosong oleh WAF)
+		`<!DOCTYPE html><html><head><meta charset="utf-8"><title id="slg-title"></title>`,
+		// panel dibuat challenge.js
+		`<div id="slg-box" class="slg-box">Security Detection</div>`,
+		// fase decrypt pasca-klik
+		`<body>Dynamic Decrypting . . . Security Detection Powered By SafeLine WAF</body>`,
+	}
+	for i, h := range challenge {
+		if !masihChallenge([]byte(h)) {
+			t.Errorf("challenge #%d tak terdeteksi: %.60s", i, h)
+		}
+	}
+	bersih := []string{
+		// halaman artikel OJS
+		`<title>Investigating Students’ Mathematical Argumentation | Mathematics Education Journal</title>`,
+		// body PDF (bytes "%PDF-1.4 ...") — jangan ditandai challenge
+		`%PDF-1.4
+1 0 obj <</Type/Catalog>> endobj`,
+		// HTML kosong
+		``,
+	}
+	for i, h := range bersih {
+		if masihChallenge([]byte(h)) {
+			t.Errorf("bukan-challenge #%d salah ditandai: %.60s", i, h)
+		}
+	}
+}

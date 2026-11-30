@@ -38,9 +38,20 @@ const (
 
 // challengeFetcher = satu GET via transport anti-WAF. Implementasi produksi:
 // tlsFetcher (tls-client). Dlm test: fake bertingkat.
+//
+// final = URL FINAL setelah rantai redirect otomatis transport ("" bila tak
+// diketahui). Kunci perbaikan G-f (approve user 29 Nov 2026 — doc 44 §5):
+// balasan 403 challenge datang dari HOST TUJUAN, bukan dari URL mentah — jadi
+// host, kunci cache, target solve, dan retry semuanya harus memakai final.
 type challengeFetcher interface {
-	get(rawURL, referer, ua, cookie string) (status int, body []byte, err error)
+	get(rawURL, referer, ua, cookie string) (status int, body []byte, final string, err error)
 }
+
+// bodyFetcher = baca isi halaman LANGSUNG dari browser (chromedp) — dipakai
+// sbg langkah terakhir bila HTTP+cookie tetap challenge (kelas SafeLine 468:
+// cookie solve tak diterima server, fakta 29 Nov). Implementasi: BrowserBody;
+// dlm test: fake.
+type bodyFetcher func(rawURL string) (status int, body []byte, final string, err error)
 
 // solverFunc = solve challenge Cloudflare sekali-jalan → kredensial per-host.
 // Implementasi: BrowserSolve (Go, default) / runSolver (python, env legacy);
@@ -60,64 +71,126 @@ type Hybrid struct {
 	mu     sync.Mutex
 	fetch  challengeFetcher // lazy — tlsFetcher saat pertama dipakai
 	solve  solverFunc       // lazy — runSolver saat pertama dipakai
+	body   bodyFetcher      // lazy — BrowserBody (fallback bila HTTP tetap challenge)
 	cache  map[string]hostCred
-	solves int // observability utk laporan/test
+	dead   map[string]bool // host terbukti TAK tembus via HTTP → baca via browser
+	solves int             // observability utk laporan/test
 }
 
 // NewHybrid membuat lapis hybrid kosong (transport/solver diinisialisasi lazy).
 func NewHybrid() *Hybrid {
-	return &Hybrid{cache: map[string]hostCred{}}
+	return &Hybrid{cache: map[string]hostCred{}, dead: map[string]bool{}}
 }
 
-// Fetch = GET penuh jalur anti-WAF:
-//  1. tls-client dgn kredensial cache host bila ada (cookie mati → kebaca
-//     sebagai challenge → otomatis ke langkah 2), tanpa cookie → chromeUA.
-//  2. bila balasan = challenge Cloudflare → solver (sekali) → cache kredensial
-//     → retry SEKALI dgn cookie+UA solver. Hasil retry dikembalikan apa adanya
-//     (tanpa loop) — klasifikasi retry tetap di Client.Get.
+// Fetch = GET penuh jalur anti-WAF, DENGAN rantai redirect dijadikan subjek
+// (perbaikan G-f — approve user 29 Nov 2026, doc 44 §5):
+//
+//  1. GET awal dgn kredensial cache host MENTAH bila ada (cookie mati →
+//     kebaca sbg challenge → lanjut) ; tanpa cookie → chromeUA. Transport
+//     mengikuti redirect otomatis dan mengembalikan URL FINAL.
+//  2. Bila balasan challenge → TARGET dialihkan ke URL final bila hostnya
+//     berbeda. Alasan struktural (bukan optimitas): header Cookie TIDAK
+//     diteruskan lintas-domain (fhttp makeHeadersCopier →
+//     shouldCopyHeaderOnRedirect — Cookie hanya disalin bila dest subdomain
+//     dari origin) → cf_clearance utk joiv.org tak akan pernah sampai bila
+//     kita tetap GET doi.org; solver juga harus navigasi ke host final agar
+//     joinCookies menyaring dgn host yg benar.
+//  3. Bila kredensial host final sudah ada di cache → pakai (efisiensi:
+//     1 solve / HOST, bukan 1 solve / artikel — itulah biaya 5,6 jam fase-2b).
+//  4. Belum ada → solver(target) → cache per host final → retry target.
+//  5. Retry MASIH challenge → host ini terbukti tak tembus via HTTP (kelas
+//     SafeLine 468: cookie solve ditolak server) → tandai dead + baca isi
+//     halaman langsung dari browser (bodyFetcher/BrowserBody).
 //
 // Status non-403 non-200 (404 dsb.) TIDAK memicu solve — solver hanya utk
 // challenge (body "Just a moment"/cdn-cgi/cf_chl — fakta fixture §6c).
-func (h *Hybrid) Fetch(rawURL, referer string) (int, []byte, error) {
+func (h *Hybrid) Fetch(rawURL, referer string) (int, []byte, string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	if h.fetch == nil {
 		f, err := newTLSFetcher()
 		if err != nil {
-			return 0, nil, fmt.Errorf("init tls-client: %w", err)
+			return 0, nil, "", fmt.Errorf("init tls-client: %w", err)
 		}
 		h.fetch = f
 	}
 	if h.solve == nil {
 		h.solve = pickSolver()
 	}
+	if h.body == nil {
+		h.body = BrowserBody
+	}
 
 	host := hostOf(rawURL)
+	// Host terbukti hanya bisa dibaca browser → langsung jalur browser
+	// (hemat 1 GET + 1 solve per artikel pada host kelas SafeLine).
+	if h.dead[host] {
+		return h.body(rawURL)
+	}
+
 	cred := h.cache[host]
 	ua, cookie := chromeUA, cred.cookie
 	if cookie != "" {
 		ua = cred.ua
 	}
 
-	st, body, err := h.fetch.get(rawURL, referer, ua, cookie)
+	st, body, final, err := h.fetch.get(rawURL, referer, ua, cookie)
 	if err != nil || !isChallenge(st, body) {
-		return st, body, err
+		return st, body, final, err
 	}
 
-	// Challenge: cookie lama (bila dipakai) sudah mati / belum ada → solve.
-	newCookie, newUA, serr := h.solve(rawURL)
+	// Challenge: pastikan bekerja di HOST FINAL (lihat langkah 2 docstring).
+	target := rawURL
+	if final != "" && hostOf(final) != host {
+		target = final
+	}
+	th := hostOf(target)
+
+	if target != rawURL {
+		if h.dead[th] {
+			return h.body(target)
+		}
+		// Kredensial host final (mungkin sudah di-cache artikel lain) — cookie
+		// asli tak mungkin terkirim lewat redirect lintas domain, jadi ulangi
+		// langsung ke target.
+		if c := h.cache[th]; c.cookie != "" {
+			var tf string
+			st, body, tf, err = h.fetch.get(target, referer, c.ua, c.cookie)
+			final = tf
+			if err != nil {
+				return st, body, final, err
+			}
+			if !isChallenge(st, body) {
+				return st, body, final, nil
+			}
+		}
+	}
+
+	// Challenge: cookie lama (bila dipakai) sudah mati / belum ada → solve
+	// di HOST FINAL supaya joinCookies menyaring cookie milik host tsb.
+	newCookie, newUA, serr := h.solve(target)
 	if serr != nil {
-		return st, body, fmt.Errorf("challenge %s: solver gagal: %w", host, serr)
+		return st, body, final, fmt.Errorf("challenge %s: solver gagal: %w", th, serr)
 	}
 	h.solves++
 	if newUA == "" {
 		newUA = chromeUA
 	}
 	if newCookie != "" {
-		h.cache[host] = hostCred{cookie: newCookie, ua: newUA}
+		h.cache[th] = hostCred{cookie: newCookie, ua: newUA}
 	}
-	return h.fetch.get(rawURL, referer, newUA, newCookie)
+	st2, body2, f2, err2 := h.fetch.get(target, referer, newUA, newCookie)
+	if err2 != nil {
+		return st2, body2, f2, err2
+	}
+	if isChallenge(st2, body2) {
+		// HTTP+cookie terbukti tak menembus → sekali ini tandai host sbg
+		// "butuh browser"; artikel berikutnya langsung ke jalur browser.
+		h.dead[th] = true
+		return h.body(target)
+	}
+	return st2, body2, f2, nil
 }
 
 // Solves = berapa kali solver dijalankan (observability).
@@ -180,7 +253,7 @@ func newTLSFetcher() (*tlsFetcher, error) {
 	return &tlsFetcher{cli: cli}, nil
 }
 
-func (t *tlsFetcher) get(rawURL, referer, ua, cookie string) (int, []byte, error) {
+func (t *tlsFetcher) get(rawURL, referer, ua, cookie string) (int, []byte, string, error) {
 	// Scheme http:// → tls-client (fhttp + profil TLS Chrome_152) MENOLAK
 	// cleartext dgn "http2: unsupported scheme" — fakta run E7gh 7 Okt 2026:
 	// 11 host http:// gagal total walau std GET jelas 403 (bug: jalur hybrid
@@ -192,7 +265,7 @@ func (t *tlsFetcher) get(rawURL, referer, ua, cookie string) (int, []byte, error
 	}
 	req, err := fhttp.NewRequest("GET", rawURL, nil)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, "", err
 	}
 	if ua == "" {
 		ua = chromeUA
@@ -208,22 +281,34 @@ func (t *tlsFetcher) get(rawURL, referer, ua, cookie string) (int, []byte, error
 	}
 	resp, err := t.cli.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("GET %s: %w", rawURL, err)
+		return 0, nil, "", fmt.Errorf("GET %s: %w", rawURL, err)
 	}
 	defer resp.Body.Close()
+	// final = URL hop terakhir (transport menaruh request asli tiap hop di
+	// resp.Request — fakta fhttp transport.go:599). "" bila tak diketahui.
+	final := finalURL(resp)
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("baca body: %w", err)
+		return resp.StatusCode, nil, final, fmt.Errorf("baca body: %w", err)
 	}
-	return resp.StatusCode, body, nil
+	return resp.StatusCode, body, final, nil
+}
+
+// finalURL = URL setelah rantai redirect (dipakai sbg subjek Fetch — doc 44
+// §5). Ambil dari resp.Request bila transport menyediakannya.
+func finalURL(resp *fhttp.Response) string {
+	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
+		return ""
+	}
+	return resp.Request.URL.String()
 }
 
 // getCleartext = jalur hybrid utk scheme http:// via net/http std (lihat catatan
 // di get). Header disamakan persis dgn jalur fhttp.
-func (t *tlsFetcher) getCleartext(rawURL, referer, ua, cookie string) (int, []byte, error) {
+func (t *tlsFetcher) getCleartext(rawURL, referer, ua, cookie string) (int, []byte, string, error) {
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, "", err
 	}
 	if ua == "" {
 		ua = chromeUA
@@ -239,14 +324,18 @@ func (t *tlsFetcher) getCleartext(rawURL, referer, ua, cookie string) (int, []by
 	}
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("GET %s: %w", rawURL, err)
+		return 0, nil, "", fmt.Errorf("GET %s: %w", rawURL, err)
 	}
 	defer resp.Body.Close()
+	final := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		final = resp.Request.URL.String()
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("baca body: %w", err)
+		return resp.StatusCode, nil, final, fmt.Errorf("baca body: %w", err)
 	}
-	return resp.StatusCode, body, nil
+	return resp.StatusCode, body, final, nil
 }
 
 // pickSolver = pemilih solver: default = BrowserSolve (murni-Go, browser
