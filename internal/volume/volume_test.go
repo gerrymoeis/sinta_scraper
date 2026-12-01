@@ -248,7 +248,9 @@ func TestParseCrossrefG3_EarlyViewMonth(t *testing.T) {
 func TestComputeNonOJS_CrossrefOnly(t *testing.T) {
 	// Driver non-OJS: Archive=nil — anchor fallback global MaxYear (G1),
 	// issue dlm window = crossref-only loop, TOCable=0 → complete=true
-	// (retry tak berdaya; D2=0 jujur, driver set source='crossref').
+	// (retry tak berdaya; driver set source='crossref').
+	// D2-fix (1 Des 2026): crossref-only KINI terisi dari Count Crossref
+	// (bukan 0) — label count_source=crossref (audit; artikel ber-DOI).
 	r := Compute(Input{
 		Archive: nil,
 		Crossref: ParseCrossref(crJSON(
@@ -265,8 +267,56 @@ func TestComputeNonOJS_CrossrefOnly(t *testing.T) {
 	if !r.IsComplete {
 		t.Error("is_complete = false — mau true (H18: TOCable=0, retry tak berdaya)")
 	}
-	if r.ArtPerVol != 0 {
-		t.Errorf("D2 = %v, mau 0 (tanpa TOC)", r.ArtPerVol)
+	if !strings.Contains(r.IssuesJSON, `"count_source":"crossref"`) {
+		t.Errorf("issues JSON = %s — mau count_source=crossref (label jujur)", short(r.IssuesJSON))
+	}
+	// Fix kini jalan: 3 key (11,1)/(10,2)/(10,1) masing-masing 1 item →
+	// count=1 → D2 = (1+1+1)/3 = 1 (bukan 0 — data crossref terpakai).
+	if r.ArtPerVol < 0.99 || r.ArtPerVol > 1.01 {
+		t.Errorf("D2 = %v, mau 1.0 ((1+1+1)/3 — fallback count crossref)", r.ArtPerVol)
+	}
+}
+
+// ---- D2-fix: fallback count crossref utk TOC 0-hit (kasus A j680) ----
+
+func TestComputeD2FallbackTOC0Hit(t *testing.T) {
+	// j680-case: TOC di-GET tapi 0 hit (halaman non-TOC — redirect landing;
+	// key ADA = sudah dicek, H18) → count TOC 0 → Crossref Count mengisi dgn
+	// label count_source=crossref; TOCVisited TIDAK diubah → WindowCounted/
+	// IsComplete identik sebelum-fix (guard anti parsial-permanen drift).
+	archive := []ArchiveIssue{
+		{IssueURL: "https://j.example.org/issue/view/9", Vol: 11, No: 1, Year: 2025},
+	}
+	// 4 items utk key (11,1) → Count Crossref = 4 (art() = 1 item/1 key).
+	cross4 := ParseCrossref(crJSON(
+		art(11, 1, 2025, 6), art(11, 1, 2025, 6),
+		art(11, 1, 2025, 6), art(11, 1, 2025, 6)))
+	r := Compute(Input{
+		Archive:  archive,
+		Crossref: cross4,
+		TOC:      map[string]int{"https://j.example.org/issue/view/9": 0}, // 0-hit
+	})
+	if r.ArtPerVol != 4 {
+		t.Errorf("D2 = %v, mau 4 (fallback count crossref utk TOC 0-hit)", r.ArtPerVol)
+	}
+	if r.WindowTOCable != 1 || r.WindowCounted != 1 || !r.IsComplete {
+		t.Errorf("tocable=%d counted=%d complete=%v — mau 1/1/true (TOCVisited utuh, anti-drift)",
+			r.WindowTOCable, r.WindowCounted, r.IsComplete)
+	}
+	if !strings.Contains(r.IssuesJSON, `"count_source":"crossref"`) {
+		t.Errorf("issues JSON = %s — mau count_source=crossref (label jujur)", short(r.IssuesJSON))
+	}
+	// TOC = PRIMER: count >0 MENANG di atas count crossref.
+	r2 := Compute(Input{
+		Archive:  archive,
+		Crossref: cross4,
+		TOC:      map[string]int{"https://j.example.org/issue/view/9": 7},
+	})
+	if r2.ArtPerVol != 7 {
+		t.Errorf("D2 = %v, mau 7 (TOC primer — count 4 crossref kalah)", r2.ArtPerVol)
+	}
+	if !strings.Contains(r2.IssuesJSON, `"count_source":"toc"`) {
+		t.Errorf("issues JSON = %s — mau count_source=toc", short(r2.IssuesJSON))
 	}
 }
 
@@ -285,7 +335,8 @@ func TestComputeH18_CrossrefOnlyAntiRetry(t *testing.T) {
 	in := Input{
 		Archive: archive,
 		Crossref: ParseCrossref(crJSON(
-			art(11, 1, 2025, 2), art(10, 2, 2024, 12),
+			art(11, 1, 2025, 2), art(11, 1, 2025, 2), // 2 items → Count (11,1)=2 utk fallback D2
+			art(10, 2, 2024, 12),
 		)),
 		TOC: map[string]int{"https://j.example.org/issue/view/8": 2}, // (11,1) tak bisa di-TOC
 	}
@@ -297,8 +348,14 @@ func TestComputeH18_CrossrefOnlyAntiRetry(t *testing.T) {
 	if !r.IsComplete {
 		t.Error("is_complete = false — mau true (H18: TOCable terpenuhi semua)")
 	}
+	// D2-fix: (10,2) dari TOC (2) + (11,1) fallback count crossref (2) →
+	// rata2 (2+2)/2 = 2 — WindowCounted TIDAK ter-drift (anti parsial-permanen).
 	if r.ArtPerVol != 2 {
-		t.Errorf("D2 = %v, mau 2 (rata2 dari 1 issue TOC)", r.ArtPerVol)
+		t.Errorf("D2 = %v, mau 2 (TOC 2 + fallback crossref 2 / 2 issue)", r.ArtPerVol)
+	}
+	if !strings.Contains(r.IssuesJSON, `"count_source":"toc"`) ||
+		!strings.Contains(r.IssuesJSON, `"count_source":"crossref"`) {
+		t.Errorf("issues JSON = %s — mau count_source campuran toc+crossref (label jujur)", short(r.IssuesJSON))
 	}
 }
 

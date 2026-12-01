@@ -22,13 +22,13 @@ type Result struct {
 	WindowStart    int64
 	WindowEnd      int64
 	VolPerYear     float64 // D1
-	ArtPerVol      float64 // D2 — dari TOC (primer)
+	ArtPerVol      float64 // D2 — dari TOC (primer) | count Crossref (fallback, count_source)
 	ReleaseMonths  string  // D3 "2,6,10" — min(bulan artikel thn MaxYear) per issue (refine-D/G3)
 	IssuesJSON     string  // raw SEMUA tahun, nullable field jujur — default "[]" (G4)
 	IsComplete     bool    // driver boleh override bila archive paginasi parsial
 	WindowIssues   int     // jumlah issue dlm window (audit) — baris archive Vol=0 TIDAK dihitung (G2)
 	WindowTOCable  int     // dlm window dgn issue_url (bisa di-TOC driver) — H18: syarat complete
-	WindowCounted  int     // dgn TOC count > 0 (audit; < WindowIssues = parsial)
+	WindowCounted  int     // issue TOCable yg SUDAH ter-TOC (TOCVisited) — syarat IsComplete (H18)
 	ArchiveParsed  int     // baris archive dgn Year ter-parse (log iterasi #1 gap-A)
 	UnparsedVI     int     // baris archive Vol=0 (G2: year utk anchor saja, tak dihitung D1)
 	CrossrefIssues int     // pasang (vol,no) Crossref (audit)
@@ -99,16 +99,19 @@ func Compute(in Input) Result {
 	r.CrossrefIssues = len(in.Crossref.Issues)
 
 	// 2. Issues JSON: raw SEMUA tahun (user konfirmasi 14 Okt); year/month
-	// ambil dari Crossref dulu (93-100%), fallback archive-baris; count = TOC.
+	// ambil dari Crossref dulu (93-100%), fallback archive-baris; count =
+	// TOC (primer) | Crossref Count (fallback — D2-fix 1 Des 2026, label
+	// jujur per issue via count_source).
 	type issueOut struct {
-		Vol        int64  `json:"vol"`
-		No         int64  `json:"no"`
-		Year       int64  `json:"year"`
-		Month      int64  `json:"month"`
-		ArticleCt  int64  `json:"article_count"`
-		IssueURL   string `json:"issue_url"`
-		YearSource string `json:"year_source"`
-		TOCVisited bool   `json:"-"` // driver SUDAH GET TOC utk URL ini (bisa 0 artikel) — H18 anti-resume-loop
+		Vol         int64  `json:"vol"`
+		No          int64  `json:"no"`
+		Year        int64  `json:"year"`
+		Month       int64  `json:"month"`
+		ArticleCt   int64  `json:"article_count"`
+		CountSource string `json:"count_source,omitempty"` // "toc" | "crossref" — asal article_count (audit)
+		IssueURL    string `json:"issue_url"`
+		YearSource  string `json:"year_source"`
+		TOCVisited  bool   `json:"-"` // driver SUDAH GET TOC utk URL ini (bisa 0 artikel) — H18 anti-resume-loop
 	}
 	out := make([]issueOut, 0, len(in.Archive))
 	seenVI := map[[2]int64]bool{}
@@ -142,9 +145,24 @@ func Compute(in Input) Result {
 					oi.ArticleCt = int64(c)
 				} else {
 					r.Notes = append(r.Notes, fmt.Sprintf(
-						"toc_kosong vol%dno%d (0 artikel / permanen-tak-tertersedia / template beda) — D2 exclude, completeness terpenuhi (sudah dicek)",
+						"toc_kosong vol%dno%d (0 artikel / halaman non-TOC / template beda) — count TOC 0; D2 pakai count crossref bila ada (count_source), completeness terpenuhi (sudah dicek)",
 						oi.Vol, oi.No))
 				}
+			}
+		}
+		// D2-fix (approve user 1 Des 2026): count dari TOC = PRIMER; bila 0
+		// (TOC kosong j680-case / belum ter-GET) → FALLBACK jumlah artikel
+		// Crossref per (vol,no) — sudah dihitung aggregator (parse.go), jangan
+		// dibuang. Label jujur count_source: Crossref = artikel BER-DOI
+		// terdeposit (bisa < riil utk jurnal DOI-tipis — P4: TOC 10 vs CR 9,6)
+		// jadi wajib bisa dibedakan pembaca. TOCVisited TIDAK diubah →
+		// syarat IsComplete (WindowCounted×WindowTOCable) identik sebelum-fix.
+		if oi.ArticleCt > 0 {
+			oi.CountSource = "toc"
+		} else if iss.Vol != 0 {
+			if ci, ok := in.Crossref.Issues[key]; ok && ci.Count > 0 {
+				oi.ArticleCt = int64(ci.Count)
+				oi.CountSource = "crossref"
 			}
 		}
 		// G2: baris archive Vol=0 — year tetap utk anchor (loop 1), tapi
@@ -172,13 +190,24 @@ func Compute(in Input) Result {
 		ci := in.Crossref.Issues[k]
 		oi := issueOut{Vol: k[0], No: k[1], Year: ci.MaxYear,
 			Month: ci.MinMonth, YearSource: "crossref"}
+		// D2-fix (approve user 1 Des 2026): crossref-only TAK BISA di-TOC
+		// (H18) tapi jumlah artikel per issuenya ADA di Count Crossref → isi
+		// utk D2 dgn label count_source=crossref (bukti: 30 jurnal non-OJS +
+		// 5 ojs window-crossref-only dgn count=0 permanen sebelum fix).
+		if ci.Count > 0 {
+			oi.ArticleCt = int64(ci.Count)
+			oi.CountSource = "crossref"
+		}
 		// D1: crossref-only tanpa issue_url — TIDAK masuk TOC map (konsisten
-		// H18: tak bisa di-TOC driver); count=0 jujur.
+		// H18: tak bisa di-TOC driver).
 		if oi.Year >= r.WindowStart && oi.Year <= r.WindowEnd {
 			r.WindowIssues++
-			if oi.ArticleCt > 0 {
-				r.WindowCounted++
-			}
+			// WindowCounted TIDAK dihitung di sini (D2-fix): hitungannya =
+			// syarat IsComplete vs WindowTOCable — crossref-only tanpa URL
+			// tak pernah masuk TOCable; menambah counted utk OJS-campuran
+			// akan membuat counted > tocallable = parsial-permanen DRIFT
+			// (test H18: mau counted=1 utk 2 issues). Utuk non-OJS TOCable=0
+			// → IsComplete=true (L233) — angka counted tak dipakai di sana.
 		}
 		out = append(out, oi)
 	}

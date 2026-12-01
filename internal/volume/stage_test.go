@@ -8,14 +8,14 @@ import (
 	"testing"
 )
 
-// ==== stage_test.go â€” driver Tahap 3 (fake PlainGetter â€” mock DB+HTML, tanpa
+// ==== stage_test.go — driver Tahap 3 (fake PlainGetter — mock DB+HTML, tanpa
 // jaringan; urutan revisi approve user 14 Okt 2026) ====
 //
 // 4 kasus: OJS happy (archive paginasi + Crossref H17 + TOC window) Â·
 // non-OJS (Crossref derive) Â· archive WAF 403 (parsial jujur) Â· resume skip.
 
 // fakeGetter = PlainGetter tiruan pola ojs.stage_test (map URL â†’ resp);
-// seq = urutan respons utk URL (429 lalu 200 â€” uji retry transien).
+// seq = urutan respons utk URL (429 lalu 200 — uji retry transien).
 type fakeGetter struct {
 	responses map[string]fakeResp
 	seq       map[string][]fakeResp
@@ -54,7 +54,7 @@ func (f *fakeGetter) GetPlain(rawURL, referer string) ([]byte, int, string, erro
 	return r.body, r.status, r.final, r.err
 }
 
-// seedVolume = jurnal + profil sumber (platform+canonical â€” input VolumeTargets).
+// seedVolume = jurnal + profil sumber (platform+canonical — input VolumeTargets).
 func seedVolume(t *testing.T, st *storage.Store, id int64, platform, canonical, issn string) {
 	t.Helper()
 	if _, err := st.UpsertJournals([]sinta.Journal{{
@@ -134,7 +134,7 @@ func crossrefURL(issn string) string {
 		"/works?rows=1000&sort=published&order=desc&select=volume,issue,published"
 }
 
-// TestStageVolumeHappyOJS â€” archive 2 halaman (offset) + Crossref H17 +
+// TestStageVolumeHappyOJS — archive 2 halaman (offset) + Crossref H17 +
 // TOC 3 issue window â†’ baris lengkap, complete=true, Verified=true.
 func TestStageVolumeHappyOJS(t *testing.T) {
 	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
@@ -179,7 +179,7 @@ func TestStageVolumeHappyOJS(t *testing.T) {
 		t.Fatalf("Verified=false: %s", rep.VerifyMsg)
 	}
 	if rep.Processed != 1 || rep.ArchiveGET != 2 || rep.TOCGET != 3 || rep.CrossrefGET != 1 {
-		t.Errorf("processed=%d archiveGET=%d tocGET=%d crossrefGET=%d â€” mau 1/2/3/1",
+		t.Errorf("processed=%d archiveGET=%d tocGET=%d crossrefGET=%d — mau 1/2/3/1",
 			rep.Processed, rep.ArchiveGET, rep.TOCGET, rep.CrossrefGET)
 	}
 
@@ -188,10 +188,10 @@ func TestStageVolumeHappyOJS(t *testing.T) {
 		t.Fatalf("VolumeStats: %v ok=%v", err, ok)
 	}
 	if v.Source != "ojs" || !v.IsComplete {
-		t.Errorf("source=%q complete=%v â€” mau ojs/true", v.Source, v.IsComplete)
+		t.Errorf("source=%q complete=%v — mau ojs/true", v.Source, v.IsComplete)
 	}
 	if v.AnchorYear != 2025 || v.WindowStart != 2023 || v.WindowEnd != 2025 {
-		t.Errorf("anchor=%d window=%d-%d â€” mau 2025/2023/2025", v.AnchorYear, v.WindowStart, v.WindowEnd)
+		t.Errorf("anchor=%d window=%d-%d — mau 2025/2023/2025", v.AnchorYear, v.WindowStart, v.WindowEnd)
 	}
 	// Resume: run ke-2 = skip + 0 GET.
 	getsBefore := g.gets
@@ -200,11 +200,11 @@ func TestStageVolumeHappyOJS(t *testing.T) {
 		t.Fatalf("run2: %v", err)
 	}
 	if rep2.Skip != 1 || g.gets != getsBefore {
-		t.Errorf("run2 skip=%d gets=%d (before=%d) â€” mau skip=1 tanpa GET", rep2.Skip, g.gets, getsBefore)
+		t.Errorf("run2 skip=%d gets=%d (before=%d) — mau skip=1 tanpa GET", rep2.Skip, g.gets, getsBefore)
 	}
 }
 
-// TestStageVolumeNonOJS â€” platform custom: tanpa archive/TOC, Crossref derive,
+// TestStageVolumeNonOJS — platform custom: tanpa archive/TOC, Crossref derive,
 // source='crossref' (approve user 14 Okt).
 func TestStageVolumeNonOJS(t *testing.T) {
 	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
@@ -229,15 +229,15 @@ func TestStageVolumeNonOJS(t *testing.T) {
 		t.Fatalf("RunVolumeStage: %v", err)
 	}
 	if rep.Processed != 1 || g.gets != 1 {
-		t.Errorf("processed=%d gets=%d â€” mau 1/1 (crossref saja)", rep.Processed, g.gets)
+		t.Errorf("processed=%d gets=%d — mau 1/1 (crossref saja)", rep.Processed, g.gets)
 	}
 	v, ok, _ := st.VolumeStats(2)
 	if !ok || v.Source != "crossref" || v.AnchorYear != 2025 {
-		t.Errorf("got ok=%v source=%q anchor=%d â€” mau true/crossref/2025", ok, v.Source, v.AnchorYear)
+		t.Errorf("got ok=%v source=%q anchor=%d — mau true/crossref/2025", ok, v.Source, v.AnchorYear)
 	}
 }
 
-// TestStageVolumeArchiveWAF â€” archive 403: parsial jujur (is_complete=0),
+// TestStageVolumeArchiveWAF — archive 403: parsial jujur (is_complete=0),
 // anchor crossref-only fallback, Verified=false (resume retry).
 func TestStageVolumeArchiveWAF(t *testing.T) {
 	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
@@ -262,18 +262,18 @@ func TestStageVolumeArchiveWAF(t *testing.T) {
 		t.Fatalf("RunVolumeStage: %v", err)
 	}
 	if rep.Partial != 1 || rep.Verified {
-		t.Errorf("partial=%d verified=%v â€” mau 1/false (archive 403 parsial)", rep.Partial, rep.Verified)
+		t.Errorf("partial=%d verified=%v — mau 1/false (archive 403 parsial)", rep.Partial, rep.Verified)
 	}
 	v, ok, _ := st.VolumeStats(3)
 	if !ok || v.IsComplete {
-		t.Errorf("ok=%v complete=%v â€” mau true/false (baris tersimpan parsial)", ok, v.IsComplete)
+		t.Errorf("ok=%v complete=%v — mau true/false (baris tersimpan parsial)", ok, v.IsComplete)
 	}
 	if v.AnchorYear != 2025 {
-		t.Errorf("anchor=%d â€” mau 2025 (crossref global fallback)", v.AnchorYear)
+		t.Errorf("anchor=%d — mau 2025 (crossref global fallback)", v.AnchorYear)
 	}
 }
 
-// TestStageVolumeTOCArticleless â€” TOC GET 200 tapi 0 artikel (template beda /
+// TestStageVolumeTOCArticleless — TOC GET 200 tapi 0 artikel (template beda /
 // issue kosong): key tetap dlm map (H18 "sudah dicek") â†’ complete=true,
 // bukan parsial FOREVER (Gap-A review integrasi).
 func TestStageVolumeTOCArticleless(t *testing.T) {
@@ -305,19 +305,25 @@ func TestStageVolumeTOCArticleless(t *testing.T) {
 		t.Fatalf("RunVolumeStage: %v", err)
 	}
 	if rep.Processed != 1 || rep.Partial != 0 {
-		t.Errorf("processed=%d partial=%d â€” mau 1/0 (TOC 0-artikel = sudah dicek)", rep.Processed, rep.Partial)
+		t.Errorf("processed=%d partial=%d — mau 1/0 (TOC 0-artikel = sudah dicek)", rep.Processed, rep.Partial)
 	}
 	v, ok, _ := st.VolumeStats(5)
 	if !ok || !v.IsComplete {
-		t.Errorf("ok=%v complete=%v â€” mau true (H18: TOCable terpenuhi)", ok, v.IsComplete)
+		t.Errorf("ok=%v complete=%v — mau true (H18: TOCable terpenuhi)", ok, v.IsComplete)
 	}
-	if v.ArticlesPerVolumeAvg != 0 {
-		t.Errorf("D2 = %v â€” mau 0 jujur (0 artikel terhitung)", v.ArticlesPerVolumeAvg)
+	// D2-fix (1 Des 2026): TOC 0-hit → fallback count Crossref (2 items utk
+	// vol3no1 → count=2) — D2 kini 2 dgn label count_source=crossref, bukan
+	// 0 (data tersedia jangan dibuang; label jujur di IssuesJSON).
+	if v.ArticlesPerVolumeAvg != 2 {
+		t.Errorf("D2 = %v — mau 2 (fallback count crossref utk TOC 0-hit)", v.ArticlesPerVolumeAvg)
+	}
+	if !strings.Contains(v.IssuesJSON, `"count_source":"crossref"`) {
+		t.Errorf("issues JSON = %s — mau count_source=crossref (label jujur)", v.IssuesJSON)
 	}
 }
 
-// TestStageVolumeCrossref429Retry â€” Crossref 429 (rate-limit transien) lalu
-// 200: getRetry menangani (Gap-B review integrasi) â€” processed=1, bukan parsial.
+// TestStageVolumeCrossref429Retry — Crossref 429 (rate-limit transien) lalu
+// 200: getRetry menangani (Gap-B review integrasi) — processed=1, bukan parsial.
 func TestStageVolumeCrossref429Retry(t *testing.T) {
 	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
 	if err != nil {
@@ -352,7 +358,7 @@ func TestStageVolumeCrossref429Retry(t *testing.T) {
 		t.Fatalf("RunVolumeStage: %v", err)
 	}
 	if rep.Processed != 1 || rep.Partial != 0 {
-		t.Errorf("processed=%d partial=%d â€” mau 1/0 (429 transien tertangani retry)", rep.Processed, rep.Partial)
+		t.Errorf("processed=%d partial=%d — mau 1/0 (429 transien tertangani retry)", rep.Processed, rep.Partial)
 	}
 	// Rep menghitung PEMANGGILAN (per jurnal/URL — pola stage); attempt
 	// retry internal tak dihitung (GET attempt riil = f.gets utk URL tsb).
