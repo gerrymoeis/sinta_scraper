@@ -395,3 +395,78 @@ func TestComputeIssuesJSONJujur(t *testing.T) {
 		t.Errorf("issues[0].year_source = %v, mau crossref", arr[0]["year_source"])
 	}
 }
+
+// ---- Fix-B (approve 1 Des 2026): anchor terbaik per URL + konteks series ----
+
+// TestParseArchiveIssuesCoverKalahJudul — kartu OJS: cover <a> (img saja, teks
+// kosong) muncul SEBELUM judul utk href sama (j6008/j1305-case). Dedupe lama
+// first-wins → vol/no/year=0. Fix-B: judul menang (skor) → VI terbaca.
+func TestParseArchiveIssuesCoverKalahJudul(t *testing.T) {
+	html := `
+<div class="card issue-summary">
+  <a href="https://j.example.org/index.php/x/issue/view/79">
+    <img class="card-img-top" src="https://j.example.org/public/cover79.jpg">
+  </a>
+  <div class="card-body">
+    <h2 class="card-title">
+      <a href="https://j.example.org/index.php/x/issue/view/79">VOLUME 9 ISSUE 2, DECEMBER 2026</a>
+    </h2>
+  </div>
+</div>`
+	got := ParseArchiveIssues(html, "https://j.example.org/index.php/x/issue/archive")
+	if len(got) != 1 {
+		t.Fatalf("count = %d, mau 1 (dedupe per URL)", len(got))
+	}
+	// Jaminan Fix-B: Vol/Year TERBACA (parser lama: cover <img> menang → Vol=0).
+	// No=0 & Month=0 = keterbatasan parser LAMA di luar scope Fix-B — reNo tak
+	// mengenali "ISSUE 2" (hanya "No.") & bulanID tanpa kunci "december"
+	// (hanya "desember") — dicatat jujur sbg kandidat perbaikan terpisah.
+	if got[0].Vol != 9 || got[0].Year != 2026 {
+		t.Errorf("got %+v — mau Vol9 Year2026 (judul mengalahkan cover <img>)", got[0])
+	}
+	if !strings.Contains(got[0].TextRaw, "VOLUME 9 ISSUE 2") {
+		t.Errorf("text_raw = %q — mau teks anchor judul", got[0].TextRaw)
+	}
+}
+
+// TestParseArchiveIssuesSeriesSetelahAnchor — VI di <div class="series"> SETELAH
+// </a> (sibling dlm h2 — j679/j1305-case): anchor teks polos tanpa konteks →
+// year=0 → ANCHOR GAGAL. Fix-B: konteks s/d </h2> ikut dibaca.
+func TestParseArchiveIssuesSeriesSetelahAnchor(t *testing.T) {
+	html := `
+<div class="obj_issue_summary">
+  <a class="cover" href="https://j.example.org/index.php/x/issue/view/112">
+    <img src="https://j.example.org/public/cover112.jpg" alt="">
+  </a>
+  <h2>
+    <a class="title" href="https://j.example.org/index.php/x/issue/view/112">Acta Medica Indonesiana</a>
+    <div class="series">Vol. 58 No. 3 (2026)</div>
+  </h2>
+</div>`
+	got := ParseArchiveIssues(html, "https://j.example.org/index.php/x/issue/archive")
+	if len(got) != 1 {
+		t.Fatalf("count = %d, mau 1", len(got))
+	}
+	if got[0].Vol != 58 || got[0].No != 3 || got[0].Year != 2026 {
+		t.Errorf("got %+v — mau Vol58 No3 Year2026 (series setelah anchor terbaca)", got[0])
+	}
+}
+
+// TestParseArchiveIssuesNavSebelumListing — nav "Current" (issue/view sama)
+// muncul SEBELUM listing card (j1278-case): nav tanpa VI + jauh dari </h2>
+// (konteks kosong) → skor rendah; listing (judul+VI) menang.
+func TestParseArchiveIssuesNavSebelumListing(t *testing.T) {
+	nav := `<ul class="nav"><li><a href="https://j.example.org/index.php/x/issue/view/960">Current</a></li>` +
+		strings.Repeat(`<li><a href="https://j.example.org/index.php/x/page/view/1">Menu Panjang</a></li>`, 8) +
+		`</ul>`
+	card := `<div class="card"><h2 class="card-title">` +
+		`<a href="https://j.example.org/index.php/x/issue/view/960">Vol. 13 No. 1 (January 2027)</a>` +
+		`</h2></div>`
+	got := ParseArchiveIssues(nav+card, "https://j.example.org/index.php/x/issue/archive")
+	if len(got) != 1 {
+		t.Fatalf("count = %d, mau 1 (nav+listing = 1 URL)", len(got))
+	}
+	if got[0].Vol != 13 || got[0].No != 1 || got[0].Year != 2027 {
+		t.Errorf("got %+v — mau Vol13 No1 Year2027 (listing menang atas nav)", got[0])
+	}
+}

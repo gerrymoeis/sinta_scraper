@@ -58,7 +58,7 @@ type StageReport struct {
 	Target      int
 	Skip        int // resume is_complete=1
 	NoCanonical int // canonical kosong — 0 GET, tanpa baris (rerun bila resolve menyusul)
-	NoISSN      int // non-OJS tanpa ISSN — Crossref gagal total (jujur)
+	NoISSN      int // non-OJS tanpa Crossref tersedia (ISSN kosong / terdaftar-tapi-404 permanen) — jujur
 	Processed   int // baris ditulis is_complete=1
 	Partial     int // baris ditulis is_complete=0 (retry resume — H18 anti-infinite utk kasus permanen TOCable)
 	Err         int // murni network (rerun wajib — TANPA baris)
@@ -131,25 +131,34 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 		logf("[volume] j%d %q: TANPA KANONIK (jujur — 0 GET)", t.ID, t.Name)
 		return nil
 	}
-	issn := strings.ReplaceAll(firstNonEmpty(t.ISSN, t.EISSN), "-", "")
+	issns := issnList(t)
 
 	// ── Non-OJS (30 jurnal — approve user): Crossref derive, label jujur ──
 	if t.Platform != "ojs" {
-		if issn == "" {
+		if len(issns) == 0 {
 			rep.NoISSN++
 			logf("[volume] j%d %q: non-OJS TANPA ISSN — Crossref tak bisa (jujur)", t.ID, t.Name)
 			return nil
 		}
-		cr, st, err := getCrossref(cfg, issn, rep)
-		rep.CrossrefGET++
+		cr, st, err := getCrossref(cfg, issns, rep)
 		if err != nil || st != 200 {
-			rep.Err++
-			logf("[volume] j%d %q: crossref status=%d err=%v (rerun)", t.ID, t.Name, st, err)
+			if err != nil || transien(st) {
+				rep.Err++
+				logf("[volume] j%d %q: crossref status=%d err=%v (rerun)", t.ID, t.Name, st, err)
+			} else {
+				// Fix-B1 (approve 1 Des 2026): 404 PERMENEN = ISSN tak terdaftar
+				// di Crossref (j687-case: 404 + query judul nihil) → kategori
+				// jujur NoISSN (tak memblokir verify — stageVerify hanya
+				// menyalahkan Err/Partial/drift), BUKAN Err rerun mustahil.
+				rep.NoISSN++
+				logf("[volume] j%d %q: crossref status=%d permanen — ISSN tak terdaftar di Crossref (jujur)",
+					t.ID, t.Name, st)
+			}
 			return nil
 		}
 		r := Compute(Input{Crossref: cr})
 		prov, _ := json.Marshal(map[string]any{
-			"crossref_issn": issn, "crossref_rows": cr.Rows, "h17": "sort=published&order=desc",
+			"crossref_issn": strings.Join(issns, "|"), "crossref_rows": cr.Rows, "h17": "sort=published&order=desc",
 		})
 		if err := store.UpsertVolumeStats(storage.VolumeStatsRow{
 			JournalID: t.ID, AnchorYear: r.AnchorYear, WindowStart: r.WindowStart,
@@ -173,31 +182,51 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 
 	// ── OJS: home → archive (+paginasi) ──
 	homeBody, hSt, hFinal, _ := getRetry(cfg, t.Canonical, "")
-	if hSt != 200 {
+	if hSt != 200 && transien(hSt) {
 		rep.Err++
-		logf("[volume] j%d %q: home status=%d (rerun)", t.ID, t.Name, hSt)
+		logf("[volume] j%d %q: home status=%d transien (rerun)", t.ID, t.Name, hSt)
 		return nil
 	}
-	archiveURL := findArchive(hFinal, string(homeBody))
-	archive, archiveParsial := fetchArchive(cfg, rep, archiveURL, hFinal, maxPages, logf)
-	if len(archive) == 0 {
-		// Archive 0 issue: 403 WAF / 404 / body tak ter-parse — baris tetap
-		// ditulis dgn anchor-crossref-only (Compute fallback) bila Crossref
-		// ada; parsial jujur. Tanpa archive & tanpa crossref → Err rerun.
-		logf("[volume] j%d %q: archive 0 issue (status/body) — lanjut crossref", t.ID, t.Name)
+	var archive []ArchiveIssue
+	archiveParsial := false
+	archiveURL := ""
+	if hSt == 200 {
+		archiveURL = findArchive(hFinal, string(homeBody))
+		archive, archiveParsial = fetchArchive(cfg, rep, archiveURL, hFinal, maxPages, logf)
+		if len(archive) == 0 {
+			// Archive 0 issue: 404 / body tak ter-parse — baris tetap
+			// ditulis dgn anchor-crossref-only (Compute fallback) bila Crossref
+			// ada; parsial jujur. Tanpa archive & tanpa crossref → Err rerun.
+			logf("[volume] j%d %q: archive 0 issue (status/body) — lanjut crossref", t.ID, t.Name)
+		}
+	} else {
+		// Fix-A1 (approve 1 Des 2026): home 403/404 PERMENEN (WAF — j1614-case,
+		// solver hybrid sudah gagal di 2 run) → archive mustahil utk run ini;
+		// lanjut crossref-only dgn provenance home_status jujur. Tiap run tetap
+		// coba home dulu (WAF longgar → archive kembali jalan).
+		logf("[volume] j%d %q: home status=%d permanen — archive dilewati, crossref-only (jujur)",
+			t.ID, t.Name, hSt)
 	}
 
-	// ── Crossref (H17: sort=published&order=desc — syarat #1 cap 1000 rows) ──
+	// ── Crossref (H17: sort=published&order=desc — syarat #1 cap 1000 rows;
+	// Fix-D fallback print→e-ISSN — j4957-case) ──
 	var cr CrossrefData
 	crossOK := false
-	if issn != "" {
-		data, st, err := getCrossref(cfg, issn, rep)
-		rep.CrossrefGET++
-		if err == nil && st == 200 {
+	if len(issns) > 0 {
+		data, st, err := getCrossref(cfg, issns, rep)
+		switch {
+		case err == nil && st == 200:
 			cr, crossOK = data, true
-		} else {
-			archiveParsial = true // Crossref gagal = anchor/VI sebagian hilang
-			logf("[volume] j%d %q: crossref status=%d err=%v", t.ID, t.Name, st, err)
+		case err != nil || transien(st):
+			archiveParsial = true // transien → resume retry (H18)
+			logf("[volume] j%d %q: crossref status=%d err=%v transien (resume retry)", t.ID, t.Name, st, err)
+		default:
+			// Fix-E (approve 1 Des 2026): 404 PERMENEN = ISSN tak terdaftar di
+			// Crossref (j679-case: print=e=23382732 → 404) — TIDAK men-set
+			// parsial: archive+TOC tetap dasar completeness (Gap-E analog:
+			// "mustahil" ≠ "sementara"); provenance crossref_ok=false jujur.
+			logf("[volume] j%d %q: crossref status=%d permanen — archive+TOC tetap dasar (jujur)",
+				t.ID, t.Name, st)
 		}
 	}
 	// Gap-E (H18): OJS tanpa ISSN = crossref MUSTAHIL (bukan gagal sementara)
@@ -239,9 +268,14 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 	// ── Compute#2 final + tulis ──
 	r2 := Compute(Input{Archive: archive, Crossref: cr, TOC: toc})
 	complete := r2.IsComplete && !archiveParsial
+	src := "ojs"
+	if hSt != 200 {
+		src = "crossref" // Fix-A1: tanpa archive — label sumber jujur
+	}
 	prov, _ := json.Marshal(map[string]any{
 		"archive": archiveURL, "archive_issues": len(archive),
-		"archive_parsial": archiveParsial, "crossref_issn": issn,
+		"archive_parsial": archiveParsial, "home_status": hSt,
+		"crossref_issn": strings.Join(issns, "|"),
 		"crossref_rows": cr.Rows, "crossref_ok": crossOK,
 		"toc_got": len(toc), "toc_target": len(tocTarget),
 		"h17": "sort=published&order=desc", "notes": r2.Notes,
@@ -250,7 +284,7 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 		JournalID: t.ID, AnchorYear: r2.AnchorYear, WindowStart: r2.WindowStart,
 		WindowEnd: r2.WindowEnd, VolPerYearAvg: r2.VolPerYear,
 		ArticlesPerVolumeAvg: r2.ArtPerVol, ReleaseMonths: r2.ReleaseMonths,
-		IssuesJSON: r2.IssuesJSON, Source: "ojs", IsComplete: complete,
+		IssuesJSON: r2.IssuesJSON, Source: src, IsComplete: complete,
 		ProvenanceJSON: string(prov),
 	}); err != nil {
 		return err
@@ -307,7 +341,10 @@ func fetchArchive(cfg StageConfig, rep *StageReport, archiveURL, referer string,
 }
 
 // nextOffset = URL archive page berikutnya (offset minimal lebih besar dari
-// current — pola pagination OJS; "" bila tak ada).
+// current — pola pagination OJS; "" bila tak ada). Fix-A (approve 1 Des 2026):
+// kandidat offset WAJIB se-host dgn current (link offset lintas-host —
+// scopus.com dlm badan OJS, j1710-case — ditolak: fetch page-2 lintas-host =
+// parsial palsu).
 func nextOffset(body, current string) string {
 	cur := 0
 	if m := reOffsetVal.FindStringSubmatch(current); m != nil {
@@ -325,7 +362,8 @@ func nextOffset(body, current string) string {
 		}
 		v, _ := strconv.Atoi(om[1])
 		if v > cur && (bestVal < 0 || v < bestVal) {
-			if u := absURL(current, strings.ReplaceAll(href, "&amp;", "&")); u != "" {
+			if u := absURL(current, strings.ReplaceAll(href, "&amp;", "&")); u != "" &&
+				urlHost(u) == urlHost(current) {
 				best, bestVal = u, v
 			}
 		}
@@ -350,22 +388,35 @@ func findArchive(base, body string) string {
 // getCrossref = GET works H17 (rows=1000 + sort=published&order=desc — syarat
 // #1: items terbaru dulu → cap 1000 = jendela V3 selalu keambil utk jurnal
 // besar; P4 TANPA sort = gap H17). Polite via Client (garuda).
-func getCrossref(cfg StageConfig, issn string, rep *StageReport) (CrossrefData, int, error) {
-	if issn == "" {
+// Fix-D (approve 1 Des 2026): fallback print→e-ISSN — print 404 TIDAK berarti
+// e-ISSN 404 (j4957-case: print 20891790→404, e-ISSN 26228645→139 rows).
+// Kandidat berurutan (issnList: print dulu, lalu e-ISSN, dedup) sampai 200
+// pertama; CrossrefGET dihitung per panggilan getRetry (per URL riil).
+func getCrossref(cfg StageConfig, issns []string, rep *StageReport) (CrossrefData, int, error) {
+	if len(issns) == 0 {
 		return CrossrefData{}, 0, fmt.Errorf("tanpa issn")
 	}
-	u := fmt.Sprintf("https://api.crossref.org/journals/%s/works?rows=1000&sort=published&order=desc&select=volume,issue,published",
-		issn)
-	if cfg.CrossrefMailto != "" {
-		u += "&mailto=" + cfg.CrossrefMailto
+	st := 0
+	var err error
+	for i, issn := range issns {
+		u := fmt.Sprintf("https://api.crossref.org/journals/%s/works?rows=1000&sort=published&order=desc&select=volume,issue,published",
+			issn)
+		if cfg.CrossrefMailto != "" {
+			u += "&mailto=" + cfg.CrossrefMailto
+		}
+		// getRetry — 429/5xx = transien Crossref (rate-limit pool polite);
+		// tanpa retry = parsial massal palsu utk semua jurnal kena 429.
+		body, got, _, e := getRetry(cfg, u, "")
+		rep.CrossrefGET++
+		st, err = got, e
+		if err == nil && st == 200 {
+			return ParseCrossref(string(body)), st, nil
+		}
+		if i+1 < len(issns) && cfg.Logf != nil {
+			cfg.Logf("[volume] crossref issn=%s status=%d err=%v — coba ISSN berikut", issn, st, err)
+		}
 	}
-	// getRetry — 429/5xx = transien Crossref (rate-limit pool polite);
-	// tanpa retry = parsial massal palsu utk semua jurnal kena 429.
-	body, st, _, err := getRetry(cfg, u, "")
-	if err != nil || st != 200 {
-		return CrossrefData{}, st, err
-	}
-	return ParseCrossref(string(body)), st, nil
+	return CrossrefData{}, st, err
 }
 
 // tocTargets = URL TOC utk issue dlm window (issues JSON Compute#1: year dlm
@@ -440,11 +491,21 @@ func stageVerify(rep *StageReport, logf func(string, ...any)) {
 	logf("[volume] verifikasi: %s → VERIFIED=%v", rep.VerifyMsg, rep.Verified)
 }
 
-func firstNonEmpty(a, b string) string {
-	if strings.TrimSpace(a) != "" {
-		return a
+// issnList = kandidat ISSN utk Crossref: print dulu, lalu e-ISSN (fallback
+// Fix-D — j4957/j13087/j4748/j3203-case), bersih dari tanda hubung + dedup
+// bila identik (j679: print=e=23382732 → 1 kandidat saja).
+func issnList(t *storage.VolumeTarget) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range []string{t.ISSN, t.EISSN} {
+		s := strings.ReplaceAll(strings.TrimSpace(raw), "-", "")
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
 	}
-	return b
+	return out
 }
 
 func short(s string) string {

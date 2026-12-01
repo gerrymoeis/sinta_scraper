@@ -538,3 +538,202 @@ func TestStageVolumeVol0SkipTOC(t *testing.T) {
 		t.Errorf("processed=%d partial=%d — mau 1/0", rep.Processed, rep.Partial)
 	}
 }
+
+// ==== Fix A/B1/D/E/A1 (approve 1 Des 2026 — run volume penuh 16 kegagalan) ====
+
+// TestNextOffsetHostFilter — link offset LINTAS-HOST (scopus.com dlm badan OJS
+// — j1710-case) ditolak; offset se-host tetap dipilih.
+func TestNextOffsetHostFilter(t *testing.T) {
+	current := "https://j.example.org/index.php/x/issue/archive"
+	// Hanya lintas-host → "" (fetch page-2 scopus = parsial palsu).
+	bodyScopus := `<a href="https://scopus.com/action/showCitFormats?doi=10.1016%2Fj.ijh.2020.01.001&amp;offset=1">Scopus</a>`
+	if got := nextOffset(bodyScopus, current); got != "" {
+		t.Errorf("nextOffset = %q — mau \"\" (offset lintas-host ditolak)", got)
+	}
+	// Kandidat se-host menang meski lintas-host ikut ada di badan halaman.
+	bodyCampur := bodyScopus +
+		`<a href="https://j.example.org/index.php/x/issue/archive?offset=10">Next</a>`
+	if got := nextOffset(bodyCampur, current); got != current+"?offset=10" {
+		t.Errorf("nextOffset = %q — mau offset se-host", got)
+	}
+}
+
+// TestStageVolumeCrossrefFallbackEISSN — Fix-D: print 404 permanen → fallback
+// e-ISSN 200 (j4957-case: 20891790→404, 26228645→139 rows) → processed,
+// 2 crossref GET, tanpa parsial.
+func TestStageVolumeCrossrefFallbackEISSN(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedVolume(t, st, 11, "custom", "https://j11.test/", "2089-1790")
+	if _, err := st.UpdateJournalsE7(11, "electronic_issn", "2622-8645"); err != nil {
+		t.Fatalf("set e-issn: %v", err)
+	}
+
+	g := &fakeGetter{responses: map[string]fakeResp{
+		crossrefURL("20891790"): {body: []byte("Not Found"), status: 404, final: crossrefURL("20891790")},
+		crossrefURL("26228645"): {
+			body:   crossrefBody(crItem(3, 1, 2025, 6), crItem(3, 1, 2025, 6)),
+			status: 200, final: crossrefURL("26228645"),
+		},
+	}}
+
+	rep, err := RunVolumeStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("RunVolumeStage: %v", err)
+	}
+	if rep.Processed != 1 || rep.CrossrefGET != 2 || !rep.Verified {
+		t.Errorf("processed=%d crossrefGET=%d verified=%v — mau 1/2/true (fallback e-ISSN)",
+			rep.Processed, rep.CrossrefGET, rep.Verified)
+	}
+	v, ok, _ := st.VolumeStats(11)
+	if !ok || v.Source != "crossref" || v.AnchorYear != 2025 {
+		t.Errorf("ok=%v source=%q anchor=%d — mau true/crossref/2025", ok, v.Source, v.AnchorYear)
+	}
+}
+
+// TestStageVolumeHome403CrossrefOnly — Fix-A1: home 403 PERMENEN (WAF —
+// j1614-case, solver hybrid sudah gagal) → archive dilewati, crossref-only
+// derive + provenance home_status=403 → complete, source=crossref, 0 archive
+// GET; transien (status=0 — j16/j681-case) TETAP Err rerun.
+func TestStageVolumeHome403CrossrefOnly(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	base := "https://j12.test/index.php/j12"
+	seedVolume(t, st, 12, "ojs", base, "2442-3084")
+
+	g := &fakeGetter{responses: map[string]fakeResp{
+		base: {body: []byte("forbidden"), status: 403, final: base},
+		crossrefURL("24423084"): {
+			body: crossrefBody(
+				crItem(7, 2, 2026, 5), crItem(7, 1, 2026, 1), crItem(6, 2, 2025, 8)),
+			status: 200, final: crossrefURL("24423084"),
+		},
+	}}
+
+	rep, err := RunVolumeStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("RunVolumeStage: %v", err)
+	}
+	if rep.Processed != 1 || rep.Partial != 0 || rep.Err != 0 || !rep.Verified {
+		t.Errorf("processed=%d partial=%d err=%d verified=%v — mau 1/0/0/true (A1: 403 permanen)",
+			rep.Processed, rep.Partial, rep.Err, rep.Verified)
+	}
+	if g.gets != 2 {
+		t.Errorf("gets=%d — mau 2 (home + crossref; TANPA archive/TOC GET)", g.gets)
+	}
+	v, ok, _ := st.VolumeStats(12)
+	if !ok || v.Source != "crossref" || !v.IsComplete || v.AnchorYear != 2026 {
+		t.Errorf("ok=%v source=%q complete=%v anchor=%d — mau true/crossref/true/2026",
+			ok, v.Source, v.IsComplete, v.AnchorYear)
+	}
+	if !strings.Contains(v.ProvenanceJSON, `"home_status":403`) {
+		t.Errorf("provenance = %s — mau home_status=403 (jujur)", v.ProvenanceJSON)
+	}
+}
+
+// TestStageVolumeHome0TetapErr — home status=0 (transien jaringan — j16/j681
+// -case) TETAP Err rerun; bukan crossref-only (bukan fakta permanen).
+func TestStageVolumeHome0TetapErr(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	base := "https://j15.test/index.php/j15"
+	seedVolume(t, st, 15, "ojs", base, "0852-0682")
+
+	g := &fakeGetter{responses: map[string]fakeResp{
+		base: {body: nil, status: 0, final: base, err: errJaringanTiruan{}},
+	}}
+
+	rep, err := RunVolumeStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("RunVolumeStage: %v", err)
+	}
+	if rep.Err != 1 || rep.Processed != 0 || rep.Verified {
+		t.Errorf("err=%d processed=%d verified=%v — mau 1/0/false (transien = rerun)",
+			rep.Err, rep.Processed, rep.Verified)
+	}
+}
+
+// errJaringanTiruan = error jaringan tiruan utk uji jalur transien (status=0).
+type errJaringanTiruan struct{}
+
+func (errJaringanTiruan) Error() string { return "network tiruan" }
+
+// TestStageVolumeNonOJSCrossref404Permanen — Fix-B1: non-OJS + ISSN tak
+// terdaftar di Crossref (404 permanen — j687-case) → kategori jujur NoISSN
+// (0 Err, tanpa baris), VERIFIED=true.
+func TestStageVolumeNonOJSCrossref404Permanen(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedVolume(t, st, 13, "wordpress", "https://j13.test/", "1410-7767")
+
+	g := &fakeGetter{responses: map[string]fakeResp{
+		crossrefURL("14107767"): {body: []byte("Not Found"), status: 404, final: crossrefURL("14107767")},
+	}}
+
+	rep, err := RunVolumeStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("RunVolumeStage: %v", err)
+	}
+	if rep.NoISSN != 1 || rep.Err != 0 || rep.Processed != 0 || !rep.Verified {
+		t.Errorf("noISSN=%d err=%d processed=%d verified=%v — mau 1/0/0/true (B1: jujur)",
+			rep.NoISSN, rep.Err, rep.Processed, rep.Verified)
+	}
+	if _, ok, _ := st.VolumeStats(13); ok {
+		t.Error("baris volume stats ADA — mau TIDAK ADA (NoISSN: 0 GET tulis)")
+	}
+}
+
+// TestStageVolumeCrossref404PermanenOJS — Fix-E: OJS dgn archive+TOC lengkap
+// tapi Crossref 404 permanen (j679-case: print=e=23382732) → TIDAK parsial →
+// complete=true; provenance crossref_ok=false jujur.
+func TestStageVolumeCrossref404PermanenOJS(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	base := "https://j14.test/index.php/j14"
+	seedVolume(t, st, 14, "ojs", base, "2338-2732")
+
+	g := &fakeGetter{responses: map[string]fakeResp{
+		base: {body: homeDgnArchive(base), status: 200, final: base},
+		base + "/issue/archive": {
+			body: archivePage(base, [][2]string{
+				{base + "/issue/view/2", "Vol. 58 No. 3 (2026)"},
+				{base + "/issue/view/1", "Vol. 58 No. 2 (2026)"},
+			}, ""),
+			status: 200, final: base + "/issue/archive",
+		},
+		crossrefURL("23382732"): {body: []byte("Not Found"), status: 404, final: crossrefURL("23382732")},
+		base + "/issue/view/2":  {body: tocPage(2), status: 200, final: base + "/issue/view/2"},
+		base + "/issue/view/1":  {body: tocPage(2), status: 200, final: base + "/issue/view/1"},
+	}}
+
+	rep, err := RunVolumeStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("RunVolumeStage: %v", err)
+	}
+	if rep.Processed != 1 || rep.Partial != 0 || !rep.Verified {
+		t.Errorf("processed=%d partial=%d verified=%v — mau 1/0/true (404 permanen ≠ parsial)",
+			rep.Processed, rep.Partial, rep.Verified)
+	}
+	v, ok, _ := st.VolumeStats(14)
+	if !ok || !v.IsComplete {
+		t.Errorf("ok=%v complete=%v — mau true (archive+TOC dasar completeness)", ok, v.IsComplete)
+	}
+	if !strings.Contains(v.ProvenanceJSON, `"crossref_ok":false`) {
+		t.Errorf("provenance = %s — mau crossref_ok=false (jujur)", v.ProvenanceJSON)
+	}
+}

@@ -52,6 +52,7 @@ var (
 	reYear        = regexp.MustCompile(`\b((?:19|20)\d{2})\b`)
 	reTag         = regexp.MustCompile(`<[^>]+>`)
 	reSpace       = regexp.MustCompile(`\s+`)
+	reH2Close     = regexp.MustCompile(`(?i)</h2>`) // batas konteks anchor (Fix-B)
 )
 
 // bulanID = kamus bulan Indonesia utk parse baris archive (opsional).
@@ -69,16 +70,25 @@ var bulanID = map[string]int64{
 // murni; base = URL archive utk resolusi relatif issue/view/<id>). Vol/no/
 // year/month = parser longgar baris teks — nullable (0) bila tak ter-parse
 // (jujur; rate-nya di-log driver utk iterasi #1 — gap-A).
+// Fix-B (approve 1 Des 2026): per URL dipilih anchor TERBAIK (skor), bukan
+// first-wins — template OJS punya 2 anchor utk href sama: cover <img> (teks
+// kosong — j679/j1305/j6008-case; dedupe lama simpan yang pertama → vol/no/
+// year=0 semua) vs judul. Teks kandidat = isi anchor + konteks s/d </h2>
+// (menangkap sibling <div class="series">Vol. X No. Y (T)</div> — j679-case).
 func ParseArchiveIssues(body, base string) []ArchiveIssue {
-	var out []ArchiveIssue
-	seen := map[string]bool{}
-	for _, m := range reArchiveHref.FindAllStringSubmatch(body, -1) {
-		href, text := m[1], stripHTML(m[3])
+	type kandidat struct {
+		iss   ArchiveIssue
+		score int
+	}
+	best := map[string]kandidat{}
+	var order []string // urutan URL kemunculan pertama (determinisme output)
+	for _, m := range reArchiveHref.FindAllStringSubmatchIndex(body, -1) {
+		href, inner := body[m[2]:m[3]], body[m[6]:m[7]]
 		u := absURL(base, href)
-		if seen[u] || strings.Contains(strings.ToLower(u), "issue/archive") {
+		if strings.Contains(strings.ToLower(u), "issue/archive") {
 			continue
 		}
-		seen[u] = true
+		text := strings.TrimSpace(stripHTML(inner) + " " + stripHTML(anchorContext(body, m[1])))
 		iss := ArchiveIssue{IssueURL: u, TextRaw: text}
 		iss.Vol = firstInt(reVol, text)
 		iss.No = firstInt(reNo, text)
@@ -92,9 +102,54 @@ func ParseArchiveIssues(body, base string) []ArchiveIssue {
 				break
 			}
 		}
-		out = append(out, iss)
+		score := 0
+		if !strings.Contains(strings.ToLower(inner), "<img") {
+			score += 8 // anchor teks-nyata (judul) menang atas cover <img>
+		}
+		if iss.Year != 0 {
+			score += 4
+		}
+		if iss.Vol != 0 {
+			score += 2
+		}
+		if iss.No != 0 {
+			score += 1
+		}
+		if prev, ok := best[u]; ok {
+			if score > prev.score { // skor sama → kandidat PERTAMA menang
+				best[u] = kandidat{iss: iss, score: score}
+			}
+			continue
+		}
+		best[u] = kandidat{iss: iss, score: score}
+		order = append(order, u)
+	}
+	out := make([]ArchiveIssue, 0, len(order))
+	for _, u := range order {
+		out = append(out, best[u].iss)
 	}
 	return out
+}
+
+// anchorContext = konteks SETELAH </a> hingga </h2> pertama (maks 400 char) —
+// menangkap teks sibling sesudah anchor (div.series "Vol. X No. Y (T)",
+// j679/j1305-case). Tanpa </h2> dlm 400 char → kosong (nav-link j1278-case:
+// menu jauh dari h2 — konteks terlalu jauh = risiko false-parse tahun/vol
+// dari kartu lain).
+func anchorContext(body string, end int) string {
+	const maxCtx = 400
+	lim := end + maxCtx
+	if lim > len(body) {
+		lim = len(body)
+	}
+	if end >= lim {
+		return ""
+	}
+	seg := body[end:lim]
+	if loc := reH2Close.FindStringIndex(seg); loc != nil {
+		return seg[:loc[0]]
+	}
+	return ""
 }
 
 // ParseCrossref mengekstrak agregat (vol,issue) dari response Crossref works
@@ -246,6 +301,19 @@ func schemeLen(u string) int {
 		return 7
 	}
 	return 0
+}
+
+// urlHost = host URL (skema dilepas, potong singga /?#) — perbandingan host
+// case-insensitive utk Fix-A nextOffset: link offset lintas-host DITOLAK.
+func urlHost(u string) string {
+	rest := u
+	if n := schemeLen(u); n > 0 {
+		rest = u[n:]
+	}
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.ToLower(rest)
 }
 
 func jsonInt64(raw json.RawMessage) int64 {

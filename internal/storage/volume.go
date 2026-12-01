@@ -125,7 +125,7 @@ type VolumeTarget struct {
 	Name      string
 	Platform  string // ojs|wordpress|custom|static|unknown
 	ISSN      string // print_issn (utama Crossref — pola probep4)
-	EISSN     string // fallback bila print kosong
+	EISSN     string // fallback bila print kosong / 404 permanen (Fix-D)
 	Canonical string // source_profile.canonical_url (SOURCE_RESOLVED)
 	Complete  bool   // resume: baris journal_volume_stats is_complete=1
 }
