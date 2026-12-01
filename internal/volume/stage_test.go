@@ -737,3 +737,58 @@ func TestStageVolumeCrossref404PermanenOJS(t *testing.T) {
 		t.Errorf("provenance = %s — mau crossref_ok=false (jujur)", v.ProvenanceJSON)
 	}
 }
+
+// TestStageVolumeScopeJournalIDs — flag -journal utk volume: target DI-SARING
+// sebelum rep.Target (drift-check stageVerify tetap cocok), jurnal di luar
+// scope TAK disentuh (0 GET, tanpa baris); scope ID tak ada = error target
+// kosong (bukan jalan penuh 261).
+func TestStageVolumeScopeJournalIDs(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	base := "https://j21.test/index.php/j21"
+	seedVolume(t, st, 21, "ojs", base, "2089-1790")
+	seedVolume(t, st, 22, "custom", "https://j22.test/", "1410-2331")
+
+	g := &fakeGetter{responses: map[string]fakeResp{
+		base: {body: homeDgnArchive(base), status: 200, final: base},
+		base + "/issue/archive": {
+			body: archivePage(base, [][2]string{
+				{base + "/issue/view/1", "Vol. 3 No. 1 (2025)"},
+			}, ""),
+			status: 200, final: base + "/issue/archive",
+		},
+		base + "/issue/view/1": {body: tocPage(2), status: 200, final: base + "/issue/view/1"},
+		crossrefURL("20891790"): {
+			body:   crossrefBody(crItem(3, 1, 2025, 2)),
+			status: 200, final: crossrefURL("20891790"),
+		},
+	}}
+
+	rep, err := RunVolumeStage(st, StageConfig{
+		Client: g, RetryDelay: 0, JournalIDs: []int64{21}, Refresh: true,
+	})
+	if err != nil {
+		t.Fatalf("RunVolumeStage: %v", err)
+	}
+	if rep.Target != 1 || rep.Processed != 1 || !rep.Verified {
+		t.Errorf("target=%d processed=%d verified=%v — mau 1/1/true (scope -journal)",
+			rep.Target, rep.Processed, rep.Verified)
+	}
+	// GET hanya utk j21: home + archive + crossref + TOC (j22 = 0).
+	if rep.ArchiveGET != 1 || rep.CrossrefGET != 1 || rep.TOCGET != 1 {
+		t.Errorf("archive=%d crossref=%d toc=%d — mau 1/1/1 (hanya j21)",
+			rep.ArchiveGET, rep.CrossrefGET, rep.TOCGET)
+	}
+	if _, ok, _ := st.VolumeStats(22); ok {
+		t.Error("j22 punya baris volume — mau TIDAK ADA (di luar scope -journal)")
+	}
+	// Scope ID tak ada di DB → error eksplisit (target kosong), bukan run penuh.
+	if _, err := RunVolumeStage(st, StageConfig{
+		Client: g, RetryDelay: 0, JournalIDs: []int64{999},
+	}); err == nil {
+		t.Error("scope ID 999 tak ada — mau error target kosong")
+	}
+}

@@ -44,6 +44,7 @@ const (
 // StageConfig = konfigurasi stage volume (diisi main.go).
 type StageConfig struct {
 	Ranks           []int
+	JournalIDs      []int64 // opsi: scope ID jurnal (kosong = semua) — pola -journal corpus
 	Refresh         bool
 	Client          PlainGetter
 	RetryDelay      time.Duration // jeda antar retry transien (0 = test)
@@ -99,12 +100,28 @@ func RunVolumeStage(store *storage.Store, cfg StageConfig) (*StageReport, error)
 	if err != nil {
 		return nil, fmt.Errorf("baca target: %w", err)
 	}
+	// Scope -journal (pola corpus): saring SEBELUM rep.Target dihitung —
+	// stageVerify cek total kategori == target, jadi target = tersaring saja;
+	// jurnal di luar scope TAK dihitung & TAK disentuh (0 GET, baris utuh).
+	if len(cfg.JournalIDs) > 0 {
+		want := make(map[int64]bool, len(cfg.JournalIDs))
+		for _, id := range cfg.JournalIDs {
+			want[id] = true
+		}
+		saring := make([]storage.VolumeTarget, 0, len(targets))
+		for i := range targets {
+			if want[targets[i].ID] {
+				saring = append(saring, targets[i])
+			}
+		}
+		targets = saring
+	}
 	rep.Target = len(targets)
 	if len(targets) == 0 {
-		return nil, fmt.Errorf("target kosong — tidak ada baris journals utk scope -rank ini")
+		return nil, fmt.Errorf("target kosong — tidak ada baris journals utk scope -rank/-journal ini")
 	}
-	logf("[volume] target = %d baris (refresh=%v maxTOC=%d maxPages=%d)",
-		len(targets), cfg.Refresh, maxTOC, maxPages)
+	logf("[volume] target = %d baris (refresh=%v journal=%v maxTOC=%d maxPages=%d)",
+		len(targets), cfg.Refresh, cfg.JournalIDs, maxTOC, maxPages)
 
 	for i := range targets {
 		t := &targets[i]
