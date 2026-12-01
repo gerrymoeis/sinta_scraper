@@ -138,9 +138,40 @@ func TestLoadDone(t *testing.T) {
 	}
 }
 
-// TestLoadWAFState — fase-2b: kandidat = id dgn note view 403/468 saja;
-// probed = id dgn note LAIN (sudah lewat jalur solver — idempoten mode WAF);
-// .tmp diabaikan; filter hanya kandidat BELUM probed.
+// TestWafFailure — klasifikasi note (vokabular probe.go): halaman view tak
+// pernah terbaca → GAGAL (layak diulang); halaman terbaca / status terminal
+// non-WAF → TUNTAS (jangan diulang).
+func TestWafFailure(t *testing.T) {
+	gagal := []string{
+		"view HTTP 403",
+		"view HTTP 468",
+		"view: GET https://doi.org/10.x/y (hybrid): status 403",
+		"view: challenge doi.org: solver gagal: solve timeout done in 60s",
+		"view: challenge doi.org: solver gagal: browser process exited",
+		"view: Get \"https://j.test/a\": dial tcp: i/o timeout",
+	}
+	beres := []string{
+		"",
+		"tanpa pointer PDF & tanpa pernyataan kuat (jujur — tetap unknown)",
+		"view HTTP 404",
+		"view HTTP 500",
+	}
+	for _, n := range gagal {
+		if !wafFailure(n) {
+			t.Errorf("wafFailure(%q) = false — harus GAGAL (diulang)", n)
+		}
+	}
+	for _, n := range beres {
+		if wafFailure(n) {
+			t.Errorf("wafFailure(%q) = true — harus TUNTAS (jangan diulang)", n)
+		}
+	}
+}
+
+// TestLoadWAFState — fase-2b: NOTE TERAKHIR per id yang menang (perbaikan
+// 30 Nov 2026, doc 44 §5). kandidat = halaman view belum pernah terbaca;
+// probed = halaman terbaca & diperiksa jujur; .tmp diabaikan; filter hanya
+// kandidat yg BELUM tuntas.
 func TestLoadWAFState(t *testing.T) {
 	dir := t.TempDir()
 	base := dir + "/oaprobe-f2.json"
@@ -153,10 +184,17 @@ func TestLoadWAFState(t *testing.T) {
 		{"article_id":11,"oa_status":"unknown","note":"view HTTP 403"},
 		{"article_id":12,"oa_status":"unknown","note":"view HTTP 468"},
 		{"article_id":13,"oa_status":"free","note":""},
-		{"article_id":14,"oa_status":"unknown","note":"tanpa pointer PDF & tanpa pernyataan kuat (jujur — tetap unknown)"}
+		{"article_id":14,"oa_status":"unknown","note":"tanpa pointer PDF & tanpa pernyataan kuat (jujur — tetap unknown)"},
+		{"article_id":15,"oa_status":"unknown","note":"view HTTP 403"},
+		{"article_id":16,"oa_status":"unknown","note":"view HTTP 404"}
 	]`)
-	// Hasil probe jalur solver (note berubah → "sudah probed") — id11 gagal solve.
-	mk("oaprobe-f2-batch002.json", `[{"article_id":11,"oa_status":"unknown","note":"view: GET https://x/status 403"}]`)
+	// Putaran lanjut: id11 GAGAL LAGI (view tak terbaca → TETAP kandidat —
+	// inilah inti perbaikannya); id15 BERES (view terbaca → keluar kandidat
+	// walau catatan lamanya 403 — bukti "note terakhir menang").
+	mk("oaprobe-f2-batch002.json", `[
+		{"article_id":11,"oa_status":"unknown","note":"view: GET https://x/a (hybrid): status 403"},
+		{"article_id":15,"oa_status":"free","note":""}
+	]`)
 	// Crash di tengah → abaikan.
 	mk("oaprobe-f2-batch003.json.tmp", `[{"article_id":99,"oa_status":"unknown","note":"view HTTP 403"}]`)
 
@@ -165,25 +203,28 @@ func TestLoadWAFState(t *testing.T) {
 		t.Fatalf("loadWAFState: %v", err)
 	}
 	if !w.cand[11] || !w.cand[12] {
-		t.Errorf("id 403/468 harus jadi kandidat: %v", w.cand)
+		t.Errorf("id 403/468 yg msh gagal harus jadi kandidat: %v", w.cand)
 	}
-	if w.cand[13] || w.cand[14] || w.cand[99] {
-		t.Errorf("free/unknown-lain/.tmp tak boleh jadi kandidat: %v", w.cand)
+	if w.probed[11] {
+		t.Error("id 11 masih gagal (note terakhir = view tak terbaca) — tak boleh probed, itu yg dulu mengunci 673 id")
 	}
-	if !w.probed[11] {
-		t.Error("id 11 (entry baru setelah probe solver) harus dianggap probed")
+	if !w.probed[15] {
+		t.Error("id 15 note terakhir = sukses → harus probed walau catatan lamanya 403 (note terakhir menang)")
+	}
+	if w.cand[13] || w.cand[14] || w.cand[16] || w.cand[99] {
+		t.Errorf("keputusan/‘tanpa pointer’/404/.tmp tak boleh jadi kandidat: %v", w.cand)
 	}
 	if w.probed[12] {
-		t.Error("id 12 belum pernah lewat solver — tak boleh probed")
+		t.Error("id 12 belum pernah tuntas — tak boleh probed")
 	}
 
-	// filter: nil = lepas; mode WAF = kandidat ∧ ¬probed.
-	all := []target{{id: 11}, {id: 12}, {id: 14}}
-	if got := filterWAFIDs(all, nil); len(got) != 3 {
-		t.Errorf("filter nil = %d target, mau 3 (tanpa filter)", len(got))
+	// filter: nil = lepas; mode WAF = kandidat ∧ ¬tuntas.
+	all := []target{{id: 11}, {id: 12}, {id: 14}, {id: 15}}
+	if got := filterWAFIDs(all, nil); len(got) != 4 {
+		t.Errorf("filter nil = %d target, mau 4 (tanpa filter)", len(got))
 	}
 	got := filterWAFIDs(all, w)
-	if len(got) != 1 || got[0].id != 12 {
-		t.Errorf("filter waf = %+v, mau hanya id 12 (11 sudah probed, 14 bukan kandidat)", got)
+	if len(got) != 2 || got[0].id != 11 || got[1].id != 12 {
+		t.Errorf("filter waf = %+v, mau hanya [11 12] (14 bukan kandidat, 15 sudah tuntas)", got)
 	}
 }

@@ -21,6 +21,11 @@ package main
 // Restart proses: daftar done dibaca ulang dari artefak → lanjut tepat di
 // sisa, bukan ulang dari nol (kehilangan max = putaran yang sedang jalan).
 //
+// Mode WAF (-retry-waf): skip = waf.probed (status KINI per id, note TERAKHIR
+// menang — lihat wafState). Kandidat yg masih gagal diulang TEPAT 1× tiap run
+// (in-memory probed mengakhiri run) → solusi fix solver benar-benar terpakai,
+// tanpa loop.
+//
 // Log: arahkan stdout/stderr ke folder project (data/runs/…) — BUKAN
 // Temp OS (fakta 28 Nov: Temp ikut terhapus saat server restart).
 
@@ -31,6 +36,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -168,24 +174,45 @@ func batchPath(outBase string, n int) string {
 	return fmt.Sprintf("%s-batch%03d.json", base, n)
 }
 
-// wafState = mode fase-2b: cand = kandidat 403/468 dari artefak (note persis);
-// probed = id yg entry artefaknya SUDAH berubah (note lain — berarti pernah
-// diprobe jalur solver, berhasil maupun gagal). Idempoten mode WAF = probed
-// (bukan done umum — kandidat memang semua sudah ada di done fase-2).
+// wafState = mode fase-2b/lanjut — status KINI per id dari artefak (NOTE
+// TERAKHIR menang, lihat loadWAFState):
+//
+//	cand   = halaman view BELUM PERNAH terbaca (403/468, solver gagal,
+//	         error jaringan) → masih layak diulang lewat solver.
+//	probed = halaman view TERBACA & diperiksa jujur (keputusan apa pun,
+//	         termasuk "tanpa pointer" dgn view 200) → JANGAN diulang.
+//
+// Idempoten mode WAF = probed (bukan done umum — kandidat memang semua
+// sudah ada di done fase-2). Anti-loop DALAM satu run = waf.probed in-memory
+// diisi sesudah tiap putaran (runBatched) — jadi satu run = tepat 1× ulang
+// per kandidat, "target habis" mengakhiri run dengan jujur.
 type wafState struct {
 	cand   map[int64]bool
 	probed map[int64]bool
 }
 
-// loadWAFState = baca artefak batch FINAL (.tmp diabaikan) → kandidat +
-// id yang sudah pernah di-probe jalur solver (lihat wafState).
+// loadWAFState = baca artefak batch FINAL (.tmp diabaikan, urut nomor
+// putaran) → kandidat + id yg sudah tuntas (lihat wafState).
+//
+// PERBAIKAN 30 Nov 2026 (approve user — doc 44 §5): dulu sifat diambil dari
+// GABUNGAN semua putaran (note ≠ "view HTTP 403/468" apa pun → probed).
+// Akibatnya kandidat yg SUDAH pernah dicoba TAPI GAGAL (note
+// "…(hybrid): status 403", "…solver gagal: solve timeout") ikut masuk probed
+// → tersaring keluar → "target habis", tak pernah bisa diulang walau
+// solutornya sudah diperbaiki (fakta: 673 id unknown terkunci begitu).
+// Kini NOTE TERAKHIR per id yg menang: masih gagal → tetap cand (boleh
+// diulang) · sudah beres → probed.
 func loadWAFState(outBase string) (*wafState, error) {
 	base := strings.TrimSuffix(outBase, ".json")
 	files, err := filepath.Glob(base + "-batch*.json")
 	if err != nil {
 		return nil, err
 	}
-	w := &wafState{cand: map[int64]bool{}, probed: map[int64]bool{}}
+	// Urut nomor putaran (lebih tinggi = lebih baru) — BUKAN alfabetis,
+	// supaya putaran ≥1000 tetap benar.
+	sort.Slice(files, func(i, j int) bool { return batchNum(files[i]) < batchNum(files[j]) })
+
+	latest := map[int64]string{}
 	for _, f := range files {
 		raw, err := os.ReadFile(f)
 		if err != nil {
@@ -196,19 +223,54 @@ func loadWAFState(outBase string) (*wafState, error) {
 			return nil, fmt.Errorf("%s: %w", f, err)
 		}
 		for _, r := range rs {
-			switch r.Note {
-			case "view HTTP 403", "view HTTP 468":
-				w.cand[r.ArticleID] = true
-			default:
-				w.probed[r.ArticleID] = true // sudah lewat jalur solver (entry baru)
-			}
+			latest[r.ArticleID] = r.Note // putaran lebih tinggi → menimpa hasil lama
+		}
+	}
+
+	w := &wafState{cand: map[int64]bool{}, probed: map[int64]bool{}}
+	for id, note := range latest {
+		if wafFailure(note) {
+			w.cand[id] = true
+		} else {
+			w.probed[id] = true
 		}
 	}
 	return w, nil
 }
 
-// filterWAFIDs = saring target ke kandidat WAF yg BELUM pernah di-probe
-// solver (nil = tanpa filter — mode biasa).
+// batchNum = nomor putaran dari path artefak ("…-batch007.json" → 7;
+// 0 bila tak ada) — dipakai utk mengurutkan putaran secara numerik.
+func batchNum(path string) int {
+	mid := filepath.Base(path)
+	if i := strings.Index(mid, "-batch"); i >= 0 {
+		mid = mid[i+len("-batch"):]
+	}
+	mid = strings.TrimSuffix(mid, ".json")
+	n := 0
+	fmt.Sscanf(mid, "%d", &n)
+	return n
+}
+
+// wafFailure = note menandakan halaman view TIDAK PERNAH terbaca → masih
+// layak diulang. Dari vokabular otoritatif probe.go (r.Note hanya 4 bentuk):
+//
+//	"view: <err>"    → GET tak pernah 200: 403/468 jalur hybrid, solver
+//	                    gagal (timeout/browser mati), atau error jaringan.
+//	"view HTTP 403/468" → status WAF apa adanya (jalur tanpa error).
+//
+// Selain itu TIDAK diulang: "" (keputusan tercapai) & "tanpa pointer" dgn
+// view 200 = halaman terbaca & diperiksa jujur; "view HTTP 404/500" dsb =
+// status jujur BUKAN masalah WAF (mis. DOI salah-register) → mode ini hanya
+// mengulang gangguan WAF/solve (jangan buang-buang GET — #2 Performa).
+func wafFailure(note string) bool {
+	if note == "view HTTP 403" || note == "view HTTP 468" {
+		return true
+	}
+	return strings.HasPrefix(note, "view: ")
+}
+
+// filterWAFIDs = saring target ke kandidat WAF yg halamannya belum pernah
+// terbaca (nil = tanpa filter — mode biasa).
 func filterWAFIDs(targets []target, w *wafState) []target {
 	if w == nil {
 		return targets

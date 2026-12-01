@@ -81,7 +81,7 @@ func main() {
 	delay := flag.Duration("delay", 700*time.Millisecond, "delay etis antar GET")
 	pagu := flag.Int("pagu", 0, "pagu GET total (0 = tanpa pagu; habis → stop jujur, artefak = yg terprobe)")
 	batch := flag.Int("batch", 0, "MODE PRODUCTION (R1): >0 = proses N artikel per putaran → artefak per putaran → APPLY OTOMATIS → putar s/d target habis (aman restart — done dibaca dari artefak lama); 0 = dry-run penuh seperti biasa")
-	retryWAF := flag.Bool("retry-waf", false, "MODE FASE-2B: probe ulang kandidat 403/468 dari artefak -out (GET lewat jalur solver hybrid: std → 403/468 → tls+BrowserSolve → retry 1×)")
+	retryWAF := flag.Bool("retry-waf", false, "MODE FASE-2B: probe ulang kandidat yg halaman view-nya BELUM PERNAH terbaca (403/468, solver gagal, error jaringan — note TERAKHIR per id) dari artefak -out; GET lewat jalur solver hybrid: std → 403/468 → tls+BrowserSolve → retry 1×")
 	flag.Parse()
 
 	db, err := sql.Open("sqlite", *dbPath)
@@ -112,7 +112,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("GAGAL baca kandidat WAF: %v", err)
 		}
-		log.Printf("[oaprobe] FASE-2B: %d kandidat 403/468 · %d sudah pernah di-probe solver (dari %s)",
+		log.Printf("[oaprobe] FASE-2B: %d kandidat blm terbaca (403/468/gagal solve) · %d sudah tuntas (dari %s)",
 			len(waf.cand), len(waf.probed), *out)
 	}
 	if *batch > 0 {

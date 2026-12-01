@@ -325,9 +325,12 @@ func masihChallenge(b []byte) bool {
 //
 // SafeLine mode "Confirm You Are Human" menunggu KLIK pada #sl-check (elemen
 // dibuat challenge.js — tak ada di HTML mentah; fakta bodysmoke 29 Nov: judul
-// kosong 45 dtk). Klik memakai chromedp.Click = mouse event CDP ASLI
-// (mouseMoved/Pressed/Released → isTrusted=true; challenge.js punya
-// isTrustedInputEvent) dgn cooldown, bukan .click() sintetis JS.
+// kosong 45 dtk). Klik memakai chromedp.Click = Input.dispatchMouseEvent
+// CDP ASLI (mousePressed + mouseReleased di pusat elemen — chromedp
+// MouseClickXY TANPA mouseMoved; keduanya tetap isTrusted=true krn event
+// datang dari pipeline input browser, dan challenge.js memang menuntut
+// isTrustedInputEvent) dgn cooldown, bukan .click() sintetis JS. Faktanya
+// cukup: run 30 Nov 91,6% konversi tanpa gerak mouse tambahan.
 //
 // Jujur bila gagal: body CDP ter-evict → pakai DOM dgn STATUS jaringan
 // (bukan mengarang 200); tak ada tangkapan dokumen → error.
