@@ -417,15 +417,31 @@ func TestParseArchiveIssuesCoverKalahJudul(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("count = %d, mau 1 (dedupe per URL)", len(got))
 	}
-	// Jaminan Fix-B: Vol/Year TERBACA (parser lama: cover <img> menang → Vol=0).
-	// No=0 & Month=0 = keterbatasan parser LAMA di luar scope Fix-B — reNo tak
-	// mengenali "ISSUE 2" (hanya "No.") & bulanID tanpa kunci "december"
-	// (hanya "desember") — dicatat jujur sbg kandidat perbaikan terpisah.
-	if got[0].Vol != 9 || got[0].Year != 2026 {
-		t.Errorf("got %+v — mau Vol9 Year2026 (judul mengalahkan cover <img>)", got[0])
+	// K2 (1 Des 2026): seluruh field wajib terbaca — Vol/Year = Fix-B (judul
+	// mengalahkan cover <img>), No = reNo pola "ISSUE 2", Month = kunci EN
+	// "december". Angka salah = regresi parser.
+	if got[0].Vol != 9 || got[0].No != 2 || got[0].Year != 2026 || got[0].Month != 12 {
+		t.Errorf("got %+v — mau Vol9 No2 Year2026 Month12", got[0])
 	}
 	if !strings.Contains(got[0].TextRaw, "VOLUME 9 ISSUE 2") {
 		t.Errorf("text_raw = %q — mau teks anchor judul", got[0].TextRaw)
+	}
+}
+
+// TestParseArchiveIssuesEmpatDigitBukanNo — guard regex reNo: "issue 2020"
+// (4 digit) TIDAK boleh jadi no (boundary \d{1,3}\b menolak sisa digit);
+// tahun harus tetap terbaca.
+func TestParseArchiveIssuesEmpatDigitBukanNo(t *testing.T) {
+	html := `<a href="https://j.example.org/index.php/x/issue/view/5">Vol 3, issue 2020 (published December 2020)</a>`
+	got := ParseArchiveIssues(html, "https://j.example.org/index.php/x/issue/archive")
+	if len(got) != 1 {
+		t.Fatalf("count = %d, mau 1", len(got))
+	}
+	if got[0].No != 0 {
+		t.Errorf("no = %d — mau 0 (\"issue 2020\" bukan nomor issue)", got[0].No)
+	}
+	if got[0].Year != 2020 || got[0].Month != 12 {
+		t.Errorf("year=%d month=%d — mau 2020/12 (December EN)", got[0].Year, got[0].Month)
 	}
 }
 

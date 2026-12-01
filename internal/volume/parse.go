@@ -48,14 +48,19 @@ var (
 	// multi-line tetap terbaca (non-greedy stop di </a> pertama).
 	reArchiveHref = regexp.MustCompile(`(?is)href="([^"]*issue/view/(\d+))"[^>]*>(.*?)</a>`)
 	reVol         = regexp.MustCompile(`(?i)\bvol(?:ume)?\.?\s*(\d{1,4})`)
-	reNo          = regexp.MustCompile(`(?i)\bno(?:mber|mr)?\.?\s*(\d{1,3})\b`)
-	reYear        = regexp.MustCompile(`\b((?:19|20)\d{2})\b`)
-	reTag         = regexp.MustCompile(`<[^>]+>`)
-	reSpace       = regexp.MustCompile(`\s+`)
-	reH2Close     = regexp.MustCompile(`(?i)</h2>`) // batas konteks anchor (Fix-B)
+	// reNo: pola "No."/"Nomor" + "Issue" (K2 fix 1 Des 2026 — j6008-case
+	// "VOLUME 9 ISSUE 2, DECEMBER 2026"). \d{1,3}\b menolak 4-digit: teks
+	// "issue 2020" TIDAK jadi no (boundary setelah digit ke-4 gagal).
+	reNo      = regexp.MustCompile(`(?i)\b(?:no(?:mber|mr)?|issue)\.?\s*(\d{1,3})\b`)
+	reYear    = regexp.MustCompile(`\b((?:19|20)\d{2})\b`)
+	reTag     = regexp.MustCompile(`<[^>]+>`)
+	reSpace   = regexp.MustCompile(`\s+`)
+	reH2Close = regexp.MustCompile(`(?i)</h2>`) // batas konteks anchor (Fix-B)
 )
 
-// bulanID = kamus bulan Indonesia utk parse baris archive (opsional).
+// bulanID = kamus bulan (Indonesia + Inggris) utk parse baris archive.
+// K2 fix 1 Des 2026: kunci EN hilang = "december"/"dec" (bulan EN lain
+// sudah kebetulan sama dgn ID: april/september/november).
 var bulanID = map[string]int64{
 	"januari": 1, "februari": 2, "maret": 3, "april": 4, "mei": 5,
 	"juni": 6, "juli": 7, "agustus": 8, "september": 9, "oktober": 10,
@@ -63,7 +68,7 @@ var bulanID = map[string]int64{
 	"jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7,
 	"agt": 8, "sep": 9, "okt": 10, "nov": 11, "des": 12,
 	"january": 1, "february": 2, "march": 3, "may": 5, "june": 6,
-	"july": 7, "august": 8, "october": 10,
+	"july": 7, "august": 8, "october": 10, "december": 12, "dec": 12,
 }
 
 // ParseArchiveIssues mengekstrak baris issue dari halaman archive OJS (fungsi
