@@ -223,6 +223,7 @@ type OjsTarget struct {
 	Resolved   bool      // SOURCE_RESOLVED — canonical resolve sudah terminal
 	HomeURL    string    // garuda_home_url (kandidat tambahan bila belum di journal_urls)
 	Candidates []OjsCand // journal_urls kind=ojs, urut url (deterministik)
+	AuthorFees string    // isi journals.author_fees ("" = belum pernah) — Q2: deteksi raw-only BELUM ditelusuri depth-2
 }
 
 // OjsTargets = jurnal scope -rank utk driver stage ojs, urut id. Kandidat =
@@ -234,7 +235,8 @@ func (s *Store) OjsTargets(ranks []int) ([]OjsTarget, error) {
 	rows, err := s.db.Query(`
 		SELECT j.id, j.name,
 		       CASE WHEN COALESCE(p.flags, '') LIKE '%SOURCE_RESOLVED%' THEN 1 ELSE 0 END,
-		       COALESCE(e.garuda_home_url, '')
+		       COALESCE(e.garuda_home_url, ''),
+		       COALESCE(j.author_fees, '')
 		FROM journals j
 		LEFT JOIN phase2_progress p ON p.journal_id = j.id
 		LEFT JOIN journal_enrichment e ON e.journal_id = j.id`+where+`
@@ -247,7 +249,7 @@ func (s *Store) OjsTargets(ranks []int) ([]OjsTarget, error) {
 	for rows.Next() {
 		var t OjsTarget
 		var res int
-		if err := rows.Scan(&t.ID, &t.Name, &res, &t.HomeURL); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &res, &t.HomeURL, &t.AuthorFees); err != nil {
 			return nil, err
 		}
 		t.Resolved = res == 1
@@ -298,13 +300,23 @@ func (s *Store) OjsTargets(ranks []int) ([]OjsTarget, error) {
 }
 
 // CountSourceResolved = jumlah baris scope dgn flag SOURCE_RESOLVED — bahan
-// stageVerify driver (pola CountMatchStatus garuda).
-func (s *Store) CountSourceResolved(ranks []int) (int, error) {
+// stageVerify driver (pola CountMatchStatus garuda). journalIDs (Q2 — pola
+// K1): bila terisi, hitung HANYA ID tsb — tanpa ini verify drift dgn scope
+// -journal (DB 211 vs report 93).
+func (s *Store) CountSourceResolved(ranks []int, journalIDs []int64) (int, error) {
 	where, args := rankWhere(ranks)
 	if where == "" {
 		where = ` WHERE`
 	} else {
 		where += ` AND`
+	}
+	if len(journalIDs) > 0 {
+		ph := make([]string, 0, len(journalIDs))
+		for _, id := range journalIDs {
+			ph = append(ph, "?")
+			args = append(args, id)
+		}
+		where += ` j.id IN (` + strings.Join(ph, ",") + `) AND`
 	}
 	var n int
 	err := s.db.QueryRow(`

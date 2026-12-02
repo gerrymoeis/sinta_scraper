@@ -43,12 +43,18 @@ type PlainGetter interface {
 const (
 	DefaultMaxCand   = 4
 	DefaultMaxPolicy = 3
+	// DefaultMaxNestedPolicy (Q2 — approve user 2 Des 2026): pagu link fee
+	// depth-2 per jurnal. 2 = buffer utk OJS dgn 2 halaman tarif (domestic/
+	// foreign split) — bukti rata-rata 1; 0/3 link fee di 3 probe pertama
+	// → scan murah, GET hanya bila link fee NYATA ada.
+	DefaultMaxNestedPolicy = 2
 )
 
 // StageConfig = konfigurasi stage ojs (diisi main.go).
 type StageConfig struct {
-	Ranks      []int // scope sinta_rank (ParseRankSet; nil = semua)
-	Refresh    bool  // abaikan resume SOURCE_RESOLVED
+	Ranks      []int   // scope sinta_rank (ParseRankSet; nil = semua)
+	JournalIDs []int64 // scope -journal (pola K1; nil = semua — Q2 2 Des 2026)
+	Refresh    bool    // abaikan resume SOURCE_RESOLVED
 	Client     PlainGetter
 	MaxCand    int           // kandidat/jurnal (≤0 → DefaultMaxCand)
 	MaxPolicy  int           // link policy/jurnal (≤0 → DefaultMaxPolicy)
@@ -100,6 +106,21 @@ func RunOJSStage(store *storage.Store, cfg StageConfig) (*StageReport, error) {
 	if err != nil {
 		return nil, fmt.Errorf("baca target: %w", err)
 	}
+	// Q2: scope -journal (pola K1 — filter SEBELUM rep.Target, jadi target
+	// tersaring; ID di luar scope TAK dihitung & TAK disentuh 0 GET).
+	if len(cfg.JournalIDs) > 0 {
+		allow := map[int64]bool{}
+		for _, id := range cfg.JournalIDs {
+			allow[id] = true
+		}
+		filtered := targets[:0]
+		for i := range targets {
+			if allow[targets[i].ID] {
+				filtered = append(filtered, targets[i])
+			}
+		}
+		targets = filtered
+	}
 	rep.Target = len(targets)
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("target kosong — tidak ada baris journals utk scope -rank ini (cek -rank & isi db)")
@@ -109,7 +130,11 @@ func RunOJSStage(store *storage.Store, cfg StageConfig) (*StageReport, error) {
 
 	for i := range targets {
 		t := &targets[i]
-		if !cfg.Refresh && t.Resolved {
+		// Q2 (approve user 2 Des 2026): raw-only (tanpa info terstruktur &
+		// belum penelusuran depth-2) TIDAK di-skip — halaman fee mungkin ada
+		// di sub-halaman (bukti 93 raw-only). FeeUnexplored=false (sudah ada
+		// nominal / marker nested_searched / fees kosong-total) = final → skip.
+		if !cfg.Refresh && t.Resolved && !feeUnexplored(t.AuthorFees) {
 			rep.Skip++
 			continue
 		}
@@ -181,7 +206,11 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 			// kategori FINAL jujur Unreachable utk Verified. TANPA terminal
 			// (SOURCE_RESOLVED) — run depan tetap mencoba ulang utk pemulihan.
 			rep.Unreachable++
-			if err := store.SetPhase2(t.ID, "", out.Flags, nil,
+			// remove SOURCE_RESOLVED (Q2 fix — konsisten dgn "TANPA terminal"):
+			// jurnal terminal LAMA yg kini unreachable tak boleh klaim terminal
+			// di DB (drift verify db vs report; juga biarkan run depan mencoba
+			// ulang — pemulihan).
+			if err := store.SetPhase2(t.ID, "", out.Flags, []string{FlagSourceResolved},
 				"murni network persisten ≥2 run (Unreachable final jujur — run depan tetap mencoba ulang)"); err != nil {
 				return fmt.Errorf("ojs: flag j%d: %w", t.ID, err)
 			}
@@ -195,7 +224,11 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 			rep.NoCanonical++ // minimal 1 respons final (403/404/5xx)
 		}
 		flags := out.Flags
-		if err := store.SetPhase2(t.ID, "", flags, nil, ""); err != nil {
+		// remove SOURCE_RESOLVED (Q2 fix — bukti j681: jurnal terminal LAMA
+		// (raw-only) diproses ulang Q2, canonical kini gagal → flag lama
+		// bertahan add-only = drift verify db=93 vs report=92. "TANPA
+		// terminal" = flag terminal ikut dihapus; run depan mencoba lagi).
+		if err := store.SetPhase2(t.ID, "", flags, []string{FlagSourceResolved}, ""); err != nil {
 			return fmt.Errorf("ojs: flag j%d: %w", t.ID, err)
 		}
 		logf("[ojs] j%d %q: canonical GAGAL (%d kandidat; flags=%v network_murni=%v) — tanpa terminal, rerun mencoba lagi",
@@ -239,10 +272,15 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 		fees         *FeeEntry
 		policyNetErr bool
 		netFail      []string // URL policy dgn hasil network run ini
+		// Q2: body final_url halaman policy status 200 — bahan scan
+		// FindNestedFeeLinks (sudah di-GET, jadi scan-nya 0 GET).
+		polBodies = map[string][]byte{}
+		linkSet   = map[string]bool{}
 	)
 	for _, l := range links {
 		rep.PolicyGET++
-		pbody, pst, _, perr := getRetry(cfg, l.URL, base)
+		pbody, pst, pfinal, perr := getRetry(cfg, l.URL, base)
+		linkSet[l.URL] = true
 		rows = append(rows, storage.PolicyRow{
 			PolicyType: ClassifyPolicyType(l.URL),
 			URL:        l.URL,
@@ -253,8 +291,65 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 			netFail = append(netFail, l.URL)
 			continue
 		}
-		if pst == 200 && fees == nil {
-			fees = ExtractFees(l.URL, pbody) // pertama non-nil menang (skor desc)
+		if pst == 200 {
+			furl := pfinal
+			if furl == "" {
+				furl = l.URL
+			}
+			polBodies[furl] = pbody
+			if fees == nil {
+				fees = ExtractFees(l.URL, pbody) // pertama non-nil menang (skor desc)
+			}
+		}
+	}
+
+	// ---- Q2: penelusuran depth-2 (approve user 2 Des 2026) ---------------
+	// fees belum punya info TERSTRUKTUR (bukti 93 raw-only: ExtractFees
+	// non-nil krn kata kunci "Author Fees" di nav, tapi TANPA nominal —
+	// halaman fee ada di sub-halaman OJS) → telusuri href halaman policy
+	// yg SUDAH di-GET (FindNestedFeeLinks, 0 GET utk scan). GET hanya link
+	// fee BARU (pagu 2/jurnal). HANYA bila SEMUA link level-1 sukses
+	// (policyNetErr=false) — cabang Opsi 2 menangani bila ada yang gagal.
+	nestedDone := false
+	if !fees.HasFee() && !policyNetErr && len(polBodies) > 0 {
+		nestedDone = true
+		nested := FindNestedFeeLinks(polBodies, linkSet, DefaultMaxNestedPolicy)
+		for _, l := range nested {
+			rep.PolicyGET++
+			nbody, nst, _, nerr := getRetry(cfg, l.URL, base)
+			rows = append(rows, storage.PolicyRow{
+				PolicyType: ClassifyPolicyType(l.URL),
+				URL:        l.URL,
+				HTTPStatus: nst,
+			})
+			if nerr != nil || nst == 0 {
+				// Gagal GET link fee baru — BELUM boleh klaim "tanpa tarif":
+				// ikut cabang Opsi 2 (persisten? → rerun mencoba lagi).
+				policyNetErr = true
+				netFail = append(netFail, l.URL)
+				continue
+			}
+			if nst == 200 {
+				// Halaman fee BARU menang HANYA bila memuat info terstruktur
+				// (HasFee) — entry raw-only level-1 tetap dipertahankan bila
+				// nested juga tanpa nominal (audit Raw asli tak hilang).
+				if got := ExtractFees(l.URL, nbody); got.HasFee() {
+					fees = got
+				}
+			}
+		}
+		// Marker idempoten: penelusuran selesai & tetap tanpa tarif →
+		// nested_searched=true → run berikutnya skip (tanpa marker: raw-only
+		// diproses ulang terus = boros GET #3). Entry lama (Raw/SourceURL
+		// audit) dipertahankan; entry kosong-total TIDAK ditulis — NO_FEE_PAGE
+		// sudah jujur & skip by Resolved (perilaku lama utuh, #4 minimalisme).
+		if !fees.HasFee() && nestedDone {
+			switch {
+			case fees != nil:
+				fees.NestedSearched = true // raw-only (level-1) — tandai
+			case t.AuthorFees != "":
+				fees = nestedMarkerEntry(t.AuthorFees) // entry lama + marker
+			}
 		}
 	}
 	if len(rows) > 0 {
@@ -307,7 +402,10 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 		// Belum persisten (transien/ link baru) — BELUM terminal (tanpa
 		// SOURCE_RESOLVED; tanpa NO_FEE_PAGE — fee page mungkin gagal di-GET).
 		rep.PolicyErr++
-		if err := store.SetPhase2(t.ID, "", flags, nil, "policy GET gagal jaringan (belum terminal)"); err != nil {
+		// remove SOURCE_RESOLVED (Q2 fix — pola sama: "BELUM terminal" dari
+		// komentar L394, tapi flag terminal lama tak pernah dihapus → drift
+		// bila jurnal sebelumnya sudah terminal).
+		if err := store.SetPhase2(t.ID, "", flags, []string{FlagSourceResolved}, "policy GET gagal jaringan (belum terminal)"); err != nil {
 			return fmt.Errorf("ojs: flag j%d: %w", t.ID, err)
 		}
 		logf("[ojs] j%d %q: canonical=%q policy GET GAGAL jaringan (%d link; fees=%v) — BELUM terminal, rerun mengulang",
@@ -319,7 +417,10 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 	if err := simpanFees(store, t.ID, fees, rep); err != nil {
 		return err
 	}
-	if fees == nil {
+	// Q2: NO_FEE_PAGE ditilasi HasFee (bukan fees==nil) — entry marker
+	// (nested_searched tanpa nominal) TETAP NO_FEE_PAGE = jujur: halaman fee
+	// sudah ditelusuri tapi tak memuat tarif.
+	if !fees.HasFee() {
 		// Canonical ada, 0 link ATAU semua link sukses tapi ExtractFees nil →
 		// NO_FEE_PAGE jujur (§7.3 butir 5 — jangan nebak).
 		rep.NoFeePage++
@@ -367,7 +468,7 @@ func simpanFees(store *storage.Store, journalID int64, fees *FeeEntry, rep *Stag
 // memblokir Verified; baris tetap di-GET ulang tiap run (pemulihan otomatis
 // bila host bangkit → terminal normal run depan).
 func stageVerify(store *storage.Store, cfg StageConfig, rep *StageReport, logf func(string, ...any)) error {
-	terisi, err := store.CountSourceResolved(cfg.Ranks)
+	terisi, err := store.CountSourceResolved(cfg.Ranks, cfg.JournalIDs)
 	if err != nil {
 		return fmt.Errorf("verifikasi: %w", err)
 	}

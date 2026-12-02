@@ -67,6 +67,69 @@ func TestFindPolicyLinksMax(t *testing.T) {
 	}
 }
 
+// ---- Q2 (approve user 2 Des 2026): penelusuran depth-2 ----
+
+// aboutHTML = halaman policy level-1: menu memuat kata kunci (anchor) tapi
+// href-nya menunjuk halaman tarif sub-halaman + noise (external/gateway/aset/
+// non-fee) — HANYA link fee same-host lolos.
+const aboutHTML = `<!DOCTYPE html><html><body>
+<nav><a href="/index.php/about">About</a>
+<a href="/index.php/about/fees">Author Fees</a>
+<a href="/index.php/about/apc">APC</a>
+<a href="/gateway/plugin/WebFeedGatewayPlugin/index">Feed</a>
+<a href="https://cdn.example.com/fee.css">CSS</a>
+<a href="/index.php/about/authors">Authors</a></nav>
+<p>Halaman about tanpa rincian tarif.</p></body></html>`
+
+func TestFindNestedFeeLinks(t *testing.T) {
+	pages := map[string][]byte{
+		"https://jurnal.ac.id/index.php/about": []byte(aboutHTML),
+	}
+	got := FindNestedFeeLinks(pages, nil, 0)
+	urls := map[string]int{}
+	for _, l := range got {
+		urls[l.URL] = l.Score
+	}
+	// Lolos: link fee same-host dari halaman level-1.
+	for _, mau := range []string{
+		"https://jurnal.ac.id/index.php/about/fees",
+		"https://jurnal.ac.id/index.php/about/apc",
+	} {
+		if _, ok := urls[mau]; !ok {
+			t.Errorf("%q harus lolos: %v", mau, urls)
+		}
+	}
+	// Tolak: non-fee (about/authors) · gateway · eksternal · aset.
+	for _, tolak := range []string{
+		"about\"", "authors", "WebFeedGatewayPlugin", "cdn.example.com", "fee.css",
+	} {
+		for u := range urls {
+			if strings.Contains(u, tolak) {
+				t.Errorf("%q tidak boleh lolos (ada di %q)", tolak, u)
+			}
+		}
+	}
+	// URL level-1 (sudah di-GET) tak boleh muncul lagi (dedupe `skip`).
+	skip := map[string]bool{"https://jurnal.ac.id/index.php/about": true}
+	got2 := FindNestedFeeLinks(pages, skip, 0)
+	for _, l := range got2 {
+		if l.URL == "https://jurnal.ac.id/index.php/about" {
+			t.Errorf("URL skip lolos: %s", l.URL)
+		}
+	}
+	// Pagu deterministik.
+	got3 := FindNestedFeeLinks(pages, nil, 1)
+	if len(got3) != 1 {
+		t.Errorf("jumlah = %d, want 1 (max)", len(got3))
+	}
+	// Tanpa keyword fee di path → kosong.
+	plain := map[string][]byte{"https://jurnal.ac.id/index.php/about": []byte(
+		`<html><body><a href="/index.php/about">About</a></body></html>`)}
+	if got4 := FindNestedFeeLinks(plain, nil, 0); len(got4) != 0 {
+		t.Errorf("hasil = %v, want kosong (tanpa link fee)", got4)
+	}
+}
+
 func TestClassifyPolicyType(t *testing.T) {
 	kasus := map[string]string{
 		"https://x.id/author/fees":      "fee",

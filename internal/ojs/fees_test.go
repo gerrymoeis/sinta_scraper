@@ -368,3 +368,64 @@ func TestFeeEntryJSONShape(t *testing.T) {
 		t.Errorf("JSON =\n%s\nwant\n%s", b, want)
 	}
 }
+
+// ---- Q2 (approve user 2 Des 2026): HasFee / feeUnexplored / nestedMarkerEntry ----
+
+func TestHasFee(t *testing.T) {
+	var nilEntry *FeeEntry
+	if nilEntry.HasFee() {
+		t.Error("nil entry harus HasFee=false")
+	}
+	if (&FeeEntry{Raw: "Author Fees", SourceURL: "https://x.id/about"}).HasFee() {
+		t.Error("raw-only (tanpa nominal) harus HasFee=false")
+	}
+	if !(&FeeEntry{Publish: []FeeValue{{Amount: 500000, Currency: "IDR"}}}).HasFee() {
+		t.Error("publish amount harus HasFee=true")
+	}
+	if !(&FeeEntry{Submission: &FeePart{IsFree: true}}).HasFee() {
+		t.Error("submission is_free harus HasFee=true")
+	}
+	if !(&FeeEntry{Publish: []FeeValue{{IsFree: true}}}).HasFee() {
+		t.Error("publish is_free harus HasFee=true")
+	}
+}
+
+func TestFeeUnexplored(t *testing.T) {
+	kasus := []struct {
+		name string
+		raw  string
+		mau  bool
+	}{
+		{"kosong", "", false},
+		{"json rusak", "{bukan-json", false},
+		{"ada nominal", `{"publish":[{"amount":500000,"currency":"IDR"}]}`, false},
+		{"is_free", `{"publish":[{"is_free":true}]}`, false},
+		{"raw-only BELUM ditelusuri", `{"raw":"Author Fees","source_url":"https://x.id/"}`, true},
+		{"raw-only SUDAH ditelusuri", `{"raw":"Author Fees","nested_searched":true}`, false},
+		{"entry marker minim", `{"nested_searched":true}`, false},
+	}
+	for _, k := range kasus {
+		if got := feeUnexplored(k.raw); got != k.mau {
+			t.Errorf("%s: feeUnexplored(%s) = %v, want %v", k.name, k.raw, got, k.mau)
+		}
+	}
+}
+
+func TestNestedMarkerEntry(t *testing.T) {
+	// Entry lama: Raw & SourceURL audit DIPERTAHANKAN + marker ditambah.
+	e := nestedMarkerEntry(`{"raw":"Author Fees","source_url":"https://x.id/about"}`)
+	if !e.NestedSearched {
+		t.Error("marker nested_searched harus true")
+	}
+	if e.Raw != "Author Fees" || e.SourceURL != "https://x.id/about" {
+		t.Errorf("audit hilang: %+v", e)
+	}
+	if e.HasFee() {
+		t.Error("marker TANPA nominal harus HasFee=false (NO_FEE_PAGE tetap jujur)")
+	}
+	// JSON rusak -> entry minimal (bukan crash).
+	e2 := nestedMarkerEntry("{rusak")
+	if e2 == nil || !e2.NestedSearched || e2.Raw != "" {
+		t.Errorf("JSON rusak: %+v, want entry minimal dgn marker", e2)
+	}
+}

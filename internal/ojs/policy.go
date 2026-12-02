@@ -128,6 +128,78 @@ func policyPath(rawurl string) string {
 	return rawurl
 }
 
+// FindNestedFeeLinks (Q2 — approve user 2 Des 2026) = kandidat halaman fee
+// dari body halaman policy yang SUDAH di-GET (BFS depth-2). Alasan: home
+// sering TIDAK memuat link tarif (bukti 93 raw-only: source_url = halaman
+// about/nav tanpa nominal, FindPolicyLinks cuma menelusuri href home) padahal
+// OJS umumnya punya menu "Author Fees" di sub-halaman (about → editorial
+// policies → fees). Scan-nya 0 GET (body sudah di memori); pagu GET = urusan
+// driver (max ≤0 = tanpa batas).
+//
+// pages = final_url halaman policy status 200 → body (base resolusi href =
+// URL halaman itu sendiri — redirect aman). skip = URL sudah di-GET (dedupe
+// terhadap links level-1). HANYA link ber-keyword fee (rePolicyKeyword pada
+// path) — link about umum TIDAK ikut (sudah dievaluasi di level-1; pagu GET
+// #3). Urut skor desc lalu URL asc = deterministik (pola FindPolicyLinks).
+func FindNestedFeeLinks(pages map[string][]byte, skip map[string]bool, max int) []PolicyLink {
+	seen := map[string]bool{}
+	for u := range skip {
+		seen[u] = true
+	}
+	var out []PolicyLink
+	for finalURL, body := range pages {
+		base, err := url.Parse(finalURL)
+		if err != nil || base.Host == "" {
+			continue
+		}
+		doc, err := html.Parse(strings.NewReader(string(body)))
+		if err != nil {
+			continue
+		}
+		var hrefs []string
+		var walk func(*html.Node)
+		walk = func(n *html.Node) {
+			if n.Type == html.ElementNode && n.Attr != nil {
+				for _, a := range n.Attr {
+					if a.Key != "href" {
+						continue
+					}
+					link := filterPolicyHref(base, a.Val)
+					if link == "" || seen[link] {
+						continue
+					}
+					seen[link] = true
+					hrefs = append(hrefs, link)
+				}
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walk(c)
+			}
+		}
+		walk(doc)
+		for _, link := range hrefs {
+			// HANYA link fee (word-boundary pada path — pola rePolicyKeyword).
+			if !rePolicyKeyword.MatchString(policyPath(link)) {
+				continue
+			}
+			out = append(out, PolicyLink{
+				URL:   link,
+				Score: len(rePolicyKeyword.FindAllString(policyPath(link), -1)),
+			})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].URL < out[j].URL
+	})
+	if max > 0 && len(out) > max {
+		out = out[:max]
+	}
+	return out
+}
+
 // ClassifyPolicyType = label tipe baris journal_policy dari URL (§11.2 —
 // about|author_guideline|copyright|privacy|fee|other). Urutan: fee dulu
 // ("author-fees" = fee, bukan guideline), lalu spesifik, lalu about.

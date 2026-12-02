@@ -1,6 +1,7 @@
 package ojs
 
 import (
+	"encoding/json"
 	"math"
 	"regexp"
 	"sort"
@@ -91,12 +92,60 @@ type FeeValue struct {
 }
 
 // FeeEntry = isi kolom journals.author_fees (K6-A Opsi C §11.3).
+// NestedSearched (Q2 — approve user 2 Des 2026): penelusuran depth-2 (link
+// fee dari halaman policy yg sudah di-GET) SUDAH dijalankan → hasil kosong =
+// FINAL jujur, jangan GET ulang tiap run (marker idempoten; tanpa marker,
+// jurnal raw-only akan diproses ulang terus = pemborosan GET #3).
 type FeeEntry struct {
-	Submission *FeePart   `json:"submission,omitempty"`
-	Review     *FeePart   `json:"review,omitempty"`
-	Publish    []FeeValue `json:"publish,omitempty"`
-	Raw        string     `json:"raw,omitempty"`        // snippet audit (cap 500)
-	SourceURL  string     `json:"source_url,omitempty"` // halaman policy asal
+	Submission     *FeePart   `json:"submission,omitempty"`
+	Review         *FeePart   `json:"review,omitempty"`
+	Publish        []FeeValue `json:"publish,omitempty"`
+	Raw            string     `json:"raw,omitempty"`        // snippet audit (cap 500)
+	SourceURL      string     `json:"source_url,omitempty"` // halaman policy asal
+	NestedSearched bool       `json:"nested_searched,omitempty"`
+}
+
+// HasFee = ada info biaya TERSTRUKTUR (amount/is_free pada salah satu jenis).
+// Dipakai utk: (a) flag NO_FEE_PAGE — entry marker (nested_searched tanpa
+// nominal) TETAP NO_FEE_PAGE (jujur: halaman fee tak memuat tarif);
+// (b) skip logic — entry tanpa HasFee & tanpa NestedSearched = belum final
+// (raw-only → Q2 menelusuri dulu sebelum mengaku kosong).
+func (f *FeeEntry) HasFee() bool {
+	if f == nil {
+		return false
+	}
+	if f.Submission != nil || f.Review != nil {
+		return true
+	}
+	return len(f.Publish) > 0
+}
+
+// feeUnexplored = author_fees ada tapi BELUM ada info terstruktur DAN belum
+// pernah penelusuran depth-2 → Q2 harus menelusuri dulu (driver: jangan
+// skip). "" / JSON rusak / sudah ada nominal / sudah nested_searched = false
+// (final — skip normal). JSON rusak = false (jangan blokir state; rerun tak
+// akan memperbaikinya juga — #1 tanpa loop boros).
+func feeUnexplored(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	var e FeeEntry
+	if err := json.Unmarshal([]byte(raw), &e); err != nil {
+		return false
+	}
+	return !e.HasFee() && !e.NestedSearched
+}
+
+// nestedMarkerEntry = entry hasil penelusuran depth-2 yg kosong: entry LAMA
+// (raw-only — Raw/SourceURL audit utuh) dgn NestedSearched=true. Tanpa entry
+// lama → entry minimal (driver memanggil hanya bila AuthorFees != "").
+func nestedMarkerEntry(prev string) *FeeEntry {
+	var e FeeEntry
+	if err := json.Unmarshal([]byte(prev), &e); err == nil {
+		e.NestedSearched = true
+		return &e
+	}
+	return &FeeEntry{NestedSearched: true}
 }
 
 // ExtractFees mengekstrak blok fee dari halaman policy (pageURL = final_url

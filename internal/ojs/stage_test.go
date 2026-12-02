@@ -204,6 +204,204 @@ func TestStageNoFeePage(t *testing.T) {
 	}
 }
 
+// TestStageQ2NestedFeePage (Q2 — approve user 2 Des 2026) — home TANPA link
+// fee (kasus 93 raw-only: tarif ada di sub-halaman) → level-1 about memuat
+// kata kunci tapi tanpa nominal → penelusuran depth-2 menemukan halaman fee
+// → nominal terisi, TANPA NO_FEE_PAGE.
+func TestStageQ2NestedFeePage(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "q2nested.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedJournal(t, st, 1, map[string]string{"https://j1.test/": "sinta"}, "")
+
+	aboutPage := []byte(`<html><body>
+<nav><a href="/index.php/about">About</a> <a href="/index.php/about/fees">Author Fees</a></nav>
+<h1>About</h1><p>Halaman about tanpa nominal — hanya menu ke halaman tarif.
+` + strings.Repeat("teks pengisi agar halaman wajar. ", 30) + `</p></body></html>`)
+	g := &fakeGetter{responses: map[string]fakeResp{
+		"https://j1.test/":                {body: homeOJS(false), status: 200, final: "https://j1.test/"},
+		"https://j1.test/index.php/about": {body: aboutPage, status: 200, final: "https://j1.test/index.php/about"},
+		"https://j1.test/index.php/about/fees": {
+			body: []byte(feePageMillah), status: 200, final: "https://j1.test/index.php/about/fees",
+		},
+	}}
+	rep, err := RunOJSStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("RunOJSStage: %v", err)
+	}
+	if rep.Resolved != 1 || rep.FeesFound != 1 {
+		t.Errorf("resolved=%d fees=%d (want 1/1) — nested search gagal menemukan tarif", rep.Resolved, rep.FeesFound)
+	}
+	if rep.NoFeePage != 0 {
+		t.Errorf("noFeePage=%d, want 0 (tarif DITEMUKAN di level-2)", rep.NoFeePage)
+	}
+	fees, err := st.AuthorFees(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fees, "9000000") {
+		t.Errorf("author_fees = %q, want memuat 9000000 (dari halaman level-2)", fees)
+	}
+	if strings.Contains(fees, "nested_searched") {
+		t.Errorf("author_fees = %q — TANPA marker: tarif ketemu = HasFee final (skip by feeUnexplored)", fees)
+	}
+	// GET: kandidat home (1) + about level-1 (1) + fee level-2 (1) = 3.
+	if g.gets != 3 {
+		t.Errorf("GET = %d, want 3 (home + about + fee)", g.gets)
+	}
+	if !rep.Verified {
+		t.Errorf("Verified = false (%s)", rep.VerifyMsg)
+	}
+}
+
+// TestStageQ2MarkerIdempoten — penelusuran depth-2 selesai tapi tetap tanpa
+// tarif → marker nested_searched ditulis pada entry raw-only lama → run
+// ke-2 SKIP dgn 0 GET (tanpa marker: raw-only diproses ulang terus).
+func TestStageQ2MarkerIdempoten(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "q2marker.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedJournal(t, st, 1, map[string]string{"https://j1.test/": "sinta"}, "")
+	// Entry raw-only lama (kasus 93: keyword ada, nominal tak ada).
+	if _, err := st.SetAuthorFees(1, `{"raw":"Author Fees","source_url":"https://j1.test/"}`); err != nil {
+		t.Fatal(err)
+	}
+	// about: memuat kata kunci tapi TANPA link fee sama sekali (nested 0).
+	aboutPage := []byte(`<html><body><h2>Author Fees</h2><p>Belum ada rincian.
+` + strings.Repeat("isi. ", 60) + `</p></body></html>`)
+	g := &fakeGetter{responses: map[string]fakeResp{
+		"https://j1.test/":                {body: homeOJS(false), status: 200, final: "https://j1.test/"},
+		"https://j1.test/index.php/about": {body: aboutPage, status: 200, final: "https://j1.test/index.php/about"},
+	}}
+	rep, err := RunOJSStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("run1: %v", err)
+	}
+	if rep.Resolved != 1 {
+		t.Errorf("run1 resolved=%d, want 1", rep.Resolved)
+	}
+	fees, err := st.AuthorFees(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fees, `"nested_searched":true`) {
+		t.Errorf("author_fees = %q, want marker nested_searched:true", fees)
+	}
+	if !strings.Contains(fees, "Author Fees") {
+		t.Errorf("author_fees = %q — Raw lama HARUS dipertahankan (audit)", fees)
+	}
+	// Run ke-2: terminal + marker → skip, 0 GET.
+	g2 := &fakeGetter{responses: map[string]fakeResp{}}
+	rep2, err := RunOJSStage(st, StageConfig{Client: g2, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("run2: %v", err)
+	}
+	if rep2.Skip != 1 || g2.gets != 0 {
+		t.Errorf("run2 skip=%d GET=%d (want 1/0 — marker idempoten)", rep2.Skip, g2.gets)
+	}
+	if !rep2.Verified {
+		t.Errorf("run2 Verified = false (%s)", rep2.VerifyMsg)
+	}
+}
+
+// TestStageQ2ScopeJournal (Q2 — pola K1): scope -journal → target tersaring,
+// ID luar scope TAK dihitung & TAK disentuh 0 GET, verify tetap akurat
+// (CountSourceResolved ikut scope — tanpa itu: DB 211 vs report 1 = drift).
+func TestStageQ2ScopeJournal(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "q2scope.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	// Dua jurnal terminal; j2 punya raw-only (akan diproses BILA tak di-scope).
+	seedJournal(t, st, 1, map[string]string{"https://j1.test/": "sinta"}, "")
+	seedJournal(t, st, 2, map[string]string{"https://j2.test/": "sinta"}, "")
+	for _, id := range []int64{1, 2} {
+		if err := st.SetPhase2(id, "", []string{FlagSourceResolved}, nil, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.SetAuthorFees(2, `{"raw":"Author Fees"}`); err != nil {
+		t.Fatal(err)
+	}
+	// Scope j1 saja → j2 (raw-only) tak boleh disentuh.
+	g := &fakeGetter{responses: map[string]fakeResp{}}
+	rep, err := RunOJSStage(st, StageConfig{Client: g, RetryDelay: 0, JournalIDs: []int64{1}})
+	if err != nil {
+		t.Fatalf("RunOJSStage: %v", err)
+	}
+	if rep.Target != 1 || rep.Skip != 1 || g.gets != 0 {
+		t.Errorf("target=%d skip=%d GET=%d (want 1/1/0)", rep.Target, rep.Skip, g.gets)
+	}
+	if !rep.Verified {
+		t.Errorf("Verified = false (%s) — count DB harus ikut scope", rep.VerifyMsg)
+	}
+	// j2 TAK disentuh: raw-only tetap tanpa marker.
+	f2, err := st.AuthorFees(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(f2, "nested_searched") {
+		t.Errorf("j2 = %q — di luar scope, tak boleh diproses", f2)
+	}
+}
+
+// TestStageQ2FlagTerminalDihapus (Q2 fix) — jurnal terminal LAMA
+// (SOURCE_RESOLVED + raw-only) diproses ulang Q2, canonical GAGAL → flag
+// terminal lama HARUS dihapus (bukti j681: add-only → drift verify db=93 vs
+// report=92). Verify hijau + run ke-2 tetap mencoba (bukan skip).
+func TestStageQ2FlagTerminalDihapus(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "q2flag.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedJournal(t, st, 1, map[string]string{"https://j1.test/": "sinta"}, "")
+	// State LAMA: terminal + raw-only (persis j681 sebelum run Q2).
+	if err := st.SetPhase2(1, "", []string{FlagSourceResolved}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetAuthorFees(1, `{"raw":"Author Fees","source_url":"https://j1.test/"}`); err != nil {
+		t.Fatal(err)
+	}
+	// Kandidat: 404 final (bukan network → NoCanonical, bukan Unreachable).
+	g := &fakeGetter{responses: map[string]fakeResp{
+		"https://j1.test/": {body: nil, status: 404, final: "https://j1.test/"},
+	}}
+	rep, err := RunOJSStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("run1: %v", err)
+	}
+	if rep.NoCanonical != 1 || rep.Resolved != 0 {
+		t.Errorf("run1 noCanonical=%d resolved=%d (want 1/0)", rep.NoCanonical, rep.Resolved)
+	}
+	if !rep.Verified {
+		t.Errorf("run1 Verified = false (%s) — SOURCE_RESOLVED lama harus ikut terhapus (db=report)", rep.VerifyMsg)
+	}
+	flags, err := st.Phase2Flags(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(flags, FlagSourceResolved) {
+		t.Errorf("flags = %q — terminal lama harus dihapus (jalur tanpa terminal)", flags)
+	}
+	// Run ke-2: TANPA terminal lama → diproses lagi (bukan skip) = pemulihan.
+	g2 := &fakeGetter{responses: map[string]fakeResp{
+		"https://j1.test/": {body: nil, status: 404, final: "https://j1.test/"},
+	}}
+	rep2, err := RunOJSStage(st, StageConfig{Client: g2, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("run2: %v", err)
+	}
+	if rep2.Skip != 0 || g2.gets == 0 {
+		t.Errorf("run2 skip=%d GET=%d (want 0/≥1 — harus mencoba ulang, bukan skip)", rep2.Skip, g2.gets)
+	}
+}
+
 // TestStageTanpaKandidat — jurnal tanpa journal_urls & tanpa home → 0 GET,
 // NoCandidate jujur, Verified=true (tak ada yg bisa diproses).
 func TestStageTanpaKandidat(t *testing.T) {

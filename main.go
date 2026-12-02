@@ -29,7 +29,7 @@ func main() {
 	latestVol := flag.String("latest-vol", "1", "jumlah volume terbaru dari cakupan -year: angka (1) | all")
 	volN := flag.Int("vol-n", 1, "scope stage corpus: jumlah volume TERAKHIR per jurnal (1 = terbaru, 2 = dua volume terakhir, dst) — doc 43 §5.1")
 	oaiMaxPages := flag.Int("oai-max-pages", corpus.DefaultMaxPages, "cap halaman resumption OAI ListRecords per jurnal (safety; O-C4 — naikkan bila log: resumption > N halaman cap safety)")
-	journalIDs := flag.String("journal", "", "scope stage corpus & volume: daftar ID jurnal (mis. 673,689 — di PowerShell WAJIB kutip) | kosong = semua — utk smoke C6 & re-run per jurnal (doc 43 §5.7)")
+	journalIDs := flag.String("journal", "", "scope stage corpus, volume & ojs: daftar ID jurnal (mis. 673,689 — di PowerShell WAJIB kutip) | kosong = semua — utk smoke C6 & re-run per jurnal (doc 43 §5.7)")
 	// Teknis bagaimana scrape berjalan
 	workers := flag.Int("workers", 4, "jumlah worker goroutine")
 	minDelay := flag.Duration("min-delay", 1*time.Second, "delay minimum global antar request")
@@ -263,14 +263,22 @@ func main() {
 		if err != nil {
 			log.Fatalf("GAGAL: %v", err)
 		}
+		// Q2 (approve user 2 Des 2026): -journal kini juga scope stage ojs
+		// (pola K1 corpus/volume) — eksekusi target kecil (mis. 93 raw-only)
+		// tanpa mengulang 261 penuh (#2/#3).
+		jids, jerr := parseJournalIDs(*journalIDs)
+		if jerr != nil {
+			log.Fatalf("GAGAL: %v", jerr)
+		}
 		if ranks == nil {
-			log.Printf("stage ojs: scope rank=all | refresh=%v", *refresh)
+			log.Printf("stage ojs: scope rank=all | journal=%v | refresh=%v", jids, *refresh)
 		} else {
-			log.Printf("stage ojs: scope rank=%v | refresh=%v", ranks, *refresh)
+			log.Printf("stage ojs: scope rank=%v | journal=%v | refresh=%v", ranks, jids, *refresh)
 		}
 		ojsStart := time.Now()
 		ojsRes, ojsErr := ojs.RunOJSStage(store, ojs.StageConfig{
 			Ranks:      ranks,
+			JournalIDs: jids,
 			Refresh:    *refresh,
 			Client:     garuda.NewClient("ojs", *userAgent, *minDelay, *maxDelay),
 			RetryDelay: 2 * time.Second,
