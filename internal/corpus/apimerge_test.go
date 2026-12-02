@@ -234,6 +234,44 @@ func TestFetchAPIFallbackRantai(t *testing.T) {
 			t.Fatalf("err = %v — mau error dgn status keduanya", err)
 		}
 	})
+	t.Run("eissn-fallback-fixb1", func(t *testing.T) {
+		// j4748-case (Fix-B1): print 25473132 → Crossref 404, e-ISSN
+		// 25493167 → 200 — tanpa fallback e-ISSN, 66 artikel produksi
+		// hilang dari run fresh (fakta probe 3 Des).
+		m := &mockGetter{}
+		m.set(crossrefPrimeraURL("25493167", ""), crossrefPrimeraSample, 200)
+		rep := &StageReport{}
+		recs, _, src, err := fetchAPIFallback(corpusCfg(m), rep,
+			&storage.CorpusTarget{ID: 4748, Name: "SAMARAH",
+				ISSN: "25473132", EISSN: "25493167"}, corpusCfg(m).Now)
+		if err != nil {
+			t.Fatalf("harus sukses via e-ISSN: %v", err)
+		}
+		if len(recs) != 2 || src != "crossref" {
+			t.Errorf("recs/src = %d/%q — mau 2/crossref", len(recs), src)
+		}
+		if rep.CrossrefGET != 2 || rep.DoajGET != 0 {
+			t.Errorf("crossref/doaj GET = %d/%d — mau 2/0 (print 404 → e-ISSN; DOAJ tak disentuh)",
+				rep.CrossrefGET, rep.DoajGET)
+		}
+	})
+	t.Run("eissn-juga-gagal-fixb1", func(t *testing.T) {
+		// 2 kandidat penuh gagal → GET terhitung semua + ringkasan jujur
+		// per percobaan (1 kandidat = format identik pola lama).
+		m := &mockGetter{} // kedua kandidat 404 default
+		rep := &StageReport{}
+		_, _, _, err := fetchAPIFallback(corpusCfg(m), rep,
+			&storage.CorpusTarget{ID: 4748, ISSN: "25473132", EISSN: "25493167"},
+			corpusCfg(m).Now)
+		if err == nil || !strings.Contains(err.Error(), "crossref st=404") ||
+			!strings.Contains(err.Error(), "doaj st=404") {
+			t.Fatalf("err = %v — mau ringkasan jujur tiap percobaan", err)
+		}
+		if rep.CrossrefGET != 2 || rep.DoajGET != 2 {
+			t.Errorf("crossref/doaj GET = %d/%d — mau 2/2 (2 kandidat penuh)",
+				rep.CrossrefGET, rep.DoajGET)
+		}
+	})
 	t.Run("tanpa-issn", func(t *testing.T) {
 		m := &mockGetter{}
 		rep := &StageReport{}

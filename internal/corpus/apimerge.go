@@ -338,45 +338,94 @@ func anyYear(v any) string {
 func fetchAPIFallback(cfg StageConfig, rep *StageReport, t *storage.CorpusTarget,
 	now time.Time) ([]OAIRecord, CrossrefWorks, string, error) {
 
-	issn := strings.ReplaceAll(firstNonEmpty(t.ISSN, t.EISSN), "-", "")
-	if issn == "" {
+	// Fix-B1 (approve user 3 Des 2026 — telusur3 jurnal OAI mati): kandidat
+	// ISSN berurutan pola Fix-D volume (issnList — print dulu, lalu e-ISSN,
+	// dedup). j4748-case: print 25473132 → Crossref 404 padahal e-ISSN
+	// 25493167 → 200 (66 artikel produksi hilang di run fresh 3 Des karena
+	// firstNonEmpty mengunci print yg 404 — e-ISSN tak pernah dicoba).
+	// GET tambahan HANYA bila kandidat sebelumnya gagal; normal (print hidup)
+	// tetap 1 GET persis pola lama.
+	issns := issnKandidat(t)
+	if len(issns) == 0 {
 		return nil, CrossrefWorks{}, "", fmt.Errorf("API-merge butuh ISSN (j%d %q tanpa ISSN)", t.ID, t.Name)
 	}
+	errZero := fmt.Errorf("0 record layak derive")
 
-	var crErr, djErr error
-	var crSt, djSt int
-
-	// 1) Crossref primer (1 GET) — sukses bila ≥1 record layak derive.
-	body, st, _, err := getRetry(cfg, crossrefPrimeraURL(issn, cfg.CrossrefMailto), "")
-	rep.CrossrefGET++
-	crSt, crErr = st, err
-	if err == nil && st == 200 {
-		recs, perr := ParseCrossrefPrimera(body)
-		if perr != nil {
-			crErr = perr
-		} else if len(recs) > 0 {
-			// 1 GET, 2 guna: body yang sama diparse utk artikel + lisensi.
-			works, _ := ParseCrossrefWorks(body, now) // gagal parse lisensi ≠ fatal (lisensi = pelengkap)
-			return recs, works, storage.ArticleSourceCrossref, nil
-		} else {
-			crErr = fmt.Errorf("0 record layak derive")
+	// 1) Crossref primer — sukses bila ≥1 record layak derive.
+	var crParts []string
+	for i, issn := range issns {
+		body, st, _, err := getRetry(cfg, crossrefPrimeraURL(issn, cfg.CrossrefMailto), "")
+		rep.CrossrefGET++
+		switch {
+		case err != nil:
+			crParts = append(crParts, fmt.Sprintf("st=%d/%v", st, err))
+		case st != 200:
+			crParts = append(crParts, fmt.Sprintf("st=%d/%v", st, nil))
+		default:
+			recs, perr := ParseCrossrefPrimera(body)
+			switch {
+			case perr != nil:
+				crParts = append(crParts, fmt.Sprintf("st=%d/%v", st, perr))
+			case len(recs) > 0:
+				// 1 GET, 2 guna: body yang sama diparse utk artikel + lisensi.
+				works, _ := ParseCrossrefWorks(body, now) // gagal parse lisensi ≠ fatal (lisensi = pelengkap)
+				return recs, works, storage.ArticleSourceCrossref, nil
+			default:
+				crParts = append(crParts, fmt.Sprintf("st=%d/%v", st, errZero))
+			}
+		}
+		if cfg.Logf != nil && i+1 < len(issns) {
+			cfg.Logf("[corpus] j%d: crossref issn=%s %s — coba ISSN berikut (Fix-B1)",
+				t.ID, issn, crParts[len(crParts)-1])
 		}
 	}
 
-	// 2) DOAJ (1 GET).
-	body2, st2, _, err2 := getRetry(cfg, doajArticlesURL(issn), "")
-	rep.DoajGET++
-	djSt, djErr = st2, err2
-	if err2 == nil && st2 == 200 {
-		recs, perr := ParseDOAJArticles(body2)
-		if perr != nil {
-			djErr = perr
-		} else if len(recs) > 0 {
-			return recs, CrossrefWorks{}, storage.ArticleSourceDOAJ, nil
-		} else {
-			djErr = fmt.Errorf("0 record layak derive")
+	// 2) DOAJ — pola sama per kandidat (ISSN DOAJ wajib dash — doajArticlesURL).
+	var djParts []string
+	for i, issn := range issns {
+		body2, st2, _, err2 := getRetry(cfg, doajArticlesURL(issn), "")
+		rep.DoajGET++
+		switch {
+		case err2 != nil:
+			djParts = append(djParts, fmt.Sprintf("st=%d/%v", st2, err2))
+		case st2 != 200:
+			djParts = append(djParts, fmt.Sprintf("st=%d/%v", st2, nil))
+		default:
+			recs, perr := ParseDOAJArticles(body2)
+			switch {
+			case perr != nil:
+				djParts = append(djParts, fmt.Sprintf("st=%d/%v", st2, perr))
+			case len(recs) > 0:
+				return recs, CrossrefWorks{}, storage.ArticleSourceDOAJ, nil
+			default:
+				djParts = append(djParts, fmt.Sprintf("st=%d/%v", st2, errZero))
+			}
+		}
+		if cfg.Logf != nil && i+1 < len(issns) {
+			cfg.Logf("[corpus] j%d: doaj issn=%s %s — coba ISSN berikut (Fix-B1)",
+				t.ID, issn, djParts[len(djParts)-1])
 		}
 	}
 
-	return nil, CrossrefWorks{}, "", fmt.Errorf("crossref st=%d/%v · doaj st=%d/%v", crSt, crErr, djSt, djErr)
+	// Ringkasan jujur tiap percobaan (1 kandidat = format identik pola lama:
+	// "crossref st=404/<nil> · doaj st=404/<nil>"; multi-kandidat disambung
+	// " | " urut print → e-ISSN).
+	return nil, CrossrefWorks{}, "", fmt.Errorf("crossref %s · doaj %s",
+		strings.Join(crParts, " | "), strings.Join(djParts, " | "))
+}
+
+// issnKandidat = kandidat ISSN API-merge: print dulu, lalu e-ISSN, bersih
+// tanda hubung + dedup bila identik (pola persis volume.issnList Fix-D).
+func issnKandidat(t *storage.CorpusTarget) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range []string{t.ISSN, t.EISSN} {
+		s := strings.ReplaceAll(strings.TrimSpace(raw), "-", "")
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }

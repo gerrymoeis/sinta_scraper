@@ -471,8 +471,19 @@ func fetchLandingFallback(cfg StageConfig, rep *StageReport, t *storage.CorpusTa
 	switch {
 	case strings.Contains(origin, "journal.oscm-forum.org"):
 		return oscmFetch(cfg, rep, t.Name, origin)
-	case strings.Contains(origin, "criticalcareshock.com"):
+	case strings.Contains(origin, "criticalcareshock.com"),
+		strings.Contains(origin, "criticalcareshock.org"):
+		// Fix-B1 (approve user 3 Des 2026): canonical fresh j687 bisa `.org`
+		// (ojs_url sinta — garuda TIDAK match j687 (garuda_home_url kosong di
+		// produksi pun) & journal_urls E7g belum ada di DB baru → source_profile
+		// kosong). Probe 3 Des: homepage `.org` = `.com` identik (201837 B)
+		// TAPI WP-REST hanya `.com` hidup (`.org` 404 — ccsFetch butuh WP-REST;
+		// OAI `.org` juga 404) → paksa `.com` (kanonik produksi — terbukti
+		// landing 28 artikel). Tanpa ini j687 = OAI MATI permanen di DB baru.
+		if !strings.Contains(origin, "criticalcareshock.com") {
+			origin = "https://criticalcareshock.com"
+		}
 		return ccsFetch(cfg, rep, t.Name, origin)
 	}
-	return nil, fmt.Errorf("landing: host %q tak didukung (deny-list ketat — hanya criticalcareshock.com & journal.oscm-forum.org)", origin)
+	return nil, fmt.Errorf("landing: host %q tak didukung (deny-list ketat — hanya criticalcareshock.com/.org & journal.oscm-forum.org)", origin)
 }

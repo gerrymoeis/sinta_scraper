@@ -304,6 +304,34 @@ func TestFetchLandingFallbackRantai(t *testing.T) {
 			t.Errorf("LandingGET = %d — mau 3 (/articles/ + homepage + WP-REST)", r.LandingGET)
 		}
 	})
+	t.Run("ccs-org-dinormalisasi-fixb1", func(t *testing.T) {
+		// j687 fresh: canonical `http://criticalcareshock.org/` (ojs_url sinta
+		// saat source_profile kosong — garuda tak match + journal_urls E7g
+		// belum ada). WP-REST `.org` 404 (fakta probe 3 Des) → dipaksa ke
+		// `.com` (kanonik produksi) sebelum ccsFetch — tanpa ini j687 = OAI
+		// MATI permanen di DB baru.
+		m := &mockGetter{}
+		articles := `<li class="e"><a href="/2026/08/"><span class="t"><strong>August 2026</strong> Volume 29 Number 4</span></a></li>
+		         <li class="e"><a href="/2026/02/"><span class="t"><strong>February 2026</strong> Volume 29 Number 1</span></a></li>`
+		heading := `<h2>Current Issue Highlights: October 2026, Volume 29 Number 5</h2>`
+		m.set("https://criticalcareshock.com/articles/", articles, 200)
+		m.set("https://criticalcareshock.com/", heading, 200)
+		m.set(ccsPostsURL("https://criticalcareshock.com", "2026-01-31T23:59:59"), ccsPostsJSON, 200)
+		// URL `.org` TAK di-set — bila di-GET = 404 → gagal (bukti normalisasi).
+		r := &StageReport{}
+		recs, err := fetchLandingFallback(corpusCfg(m), r,
+			&storage.CorpusTarget{ID: 687, Name: "Critical Care and Shock",
+				Canonical: "http://criticalcareshock.org/"})
+		if err != nil {
+			t.Fatalf("fetch (harus dinormalisasi ke .com): %v", err)
+		}
+		if len(recs) != 3 {
+			t.Errorf("record = %d — mau 3 (alur ccs penuh via .com)", len(recs))
+		}
+		if r.LandingGET != 3 {
+			t.Errorf("LandingGET = %d — mau 3 (semua ke .com)", r.LandingGET)
+		}
+	})
 }
 
 // ---- integrasi end-to-end (C3b tahap B) ----
