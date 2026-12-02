@@ -267,3 +267,23 @@ func TestInitFilterServerBlokir(t *testing.T) {
 		}
 	}
 }
+
+// TestInitFilterCookieSesiBaru: update site 2 Des 2026 mengganti nama cookie
+// sesi ci_session → sinta_public_sessions (terbukti probe POST 303). InitFilter
+// harus menerima keduanya — cookie jar membawa cookie apapun ke GET berikutnya;
+// yang penting ada sesi hidup, bukan namanya persis.
+func TestInitFilterCookieSesiBaru(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "sinta_public_sessions", Value: "sesi456", Path: "/"})
+		w.WriteHeader(http.StatusSeeOther)
+	}))
+	defer srv.Close()
+
+	s, err := NewSession("test", "test-ua/1.0", 0, 0)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if err := s.InitFilter(srv.URL, "filter_accreditation[1]=1"); err != nil {
+		t.Fatalf("InitFilter dgn cookie sesi baru sinta_public_sessions: %v", err)
+	}
+}

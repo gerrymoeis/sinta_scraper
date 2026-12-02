@@ -172,7 +172,7 @@ func (s *Session) initSessionLocked(baseURL, formData string) error {
 			// Jujur (hardening 2 Des): balasan TANPA cookie = gejala server tak
 			// kooperatif (rate-limit/blokir sementara — run 2026-12-02: AWS WAF
 			// 403 + 303-tanpa-cookie), BUKAN masalah form/cookie di sisi kita.
-			return fmt.Errorf("POST filter: server membalas TANPA cookie ci_session (HTTP %d) — dicurigai diblokir/rate-limit sementara; data tidak terpengaruh (idempoten), coba ulang nanti", status)
+			return fmt.Errorf("POST filter: server membalas TANPA cookie sesi (ci_session/sinta_public_sessions) (HTTP %d) — dicurigai diblokir/rate-limit sementara; data tidak terpengaruh (idempoten), coba ulang nanti", status)
 		}
 	}
 	if s.sortKey > 0 {
@@ -182,7 +182,7 @@ func (s *Session) initSessionLocked(baseURL, formData string) error {
 			return fmt.Errorf("POST changesort: %w", err)
 		}
 		if !ok && formData == "" {
-			return fmt.Errorf("POST changesort: server membalas TANPA cookie ci_session (HTTP %d) — dicurigai diblokir/rate-limit sementara, coba ulang nanti", status)
+			return fmt.Errorf("POST changesort: server membalas TANPA cookie sesi (ci_session/sinta_public_sessions) (HTTP %d) — dicurigai diblokir/rate-limit sementara, coba ulang nanti", status)
 		}
 	}
 	s.filterBase = baseURL
@@ -191,13 +191,20 @@ func (s *Session) initSessionLocked(baseURL, formData string) error {
 	return nil
 }
 
+// sessionCookieNames = nama cookie sesi SINTA yang diterima — keduanya dibawa
+// otomatis oleh cookie jar ke GET berikutnya (yang penting ada sesi hidup):
+//   - ci_session            — nama lama (CodeIgniter standar; nama dulu)
+//   - sinta_public_sessions — nama BARU sejak update site 2 Des 2026
+//     (terbukti probe POST: 303 + Set-Cookie sinta_public_sessions;
+//     kegagalan 2 Des 2026 = kode lama hanya mencari ci_session)
+var sessionCookieNames = []string{"ci_session", "sinta_public_sessions"}
+
 // postFormLocked mengirim 1 POST urlencoded ke baseURL dengan header navigasi
 // (Referer/Origin fakta navigasi — doc 14 Opsi B). Mengembalikan true bila
-// response membawa cookie ci_session, plus status HTTP terakhir (0 = gagal
-// jaringan/sebelum response) — supaya pemanggil dapat melaporkan blokir/
-// rate-limit secara JUJUR (bukan menyalahkan "cookie") — hardening 2 Des
-// 2026 (run -stages all: AWS WAF 403/303-tanpa-cookie). Dipanggil dengan
-// s.mu SUDAH dipegang.
+// response membawa cookie SESI (sessionCookieNames), plus status HTTP terakhir
+// (0 = gagal jaringan/sebelum response) — supaya pemanggil dapat melaporkan
+// blokir/rate-limit secara JUJUR (bukan menyalahkan "cookie") — hardening 2
+// Des 2026. Dipanggil dengan s.mu SUDAH dipegang.
 func (s *Session) postFormLocked(baseURL, body string) (bool, int, error) {
 	req, err := http.NewRequest(http.MethodPost, baseURL, strings.NewReader(body))
 	if err != nil {
@@ -222,8 +229,10 @@ func (s *Session) postFormLocked(baseURL, body string) (bool, int, error) {
 		return false, resp.StatusCode, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	for _, ck := range resp.Cookies() {
-		if ck.Name == "ci_session" {
-			return true, resp.StatusCode, nil
+		for _, name := range sessionCookieNames {
+			if ck.Name == name {
+				return true, resp.StatusCode, nil
+			}
 		}
 	}
 	return false, resp.StatusCode, nil
