@@ -267,6 +267,55 @@ func main() {
 		log.Println("stage sinta tidak diminta (-stages), dilewati")
 	}
 
+	// ── Stage garuda (Q4 §9.1: wiring logika internal/garuda — doc 40) ─
+	// P0 (28 Okt, doc 44 §5): dipindah dari posisi paling akhir ke setelah
+	// sinta. REORDER A1 (approve user 3 Des 2026): garuda kini SEBELUM ojs —
+	// bukti run fresh 2026-12-03: kandidat ojs = garuda_home_url (diisi
+	// stage INI lewat view) + journal_urls (merge E7g); pada DB BARU ojs
+	// selalu no_candidate bila garuda belum jalan → source_profile kosong →
+	// volume no_canonical semua (exit=1). Urutan `all` kini:
+	// sinta → garuda → ojs → corpus → volume → pdf — semua dependency
+	// terpenuhi: garuda←sinta · ojs←garuda · corpus/volume←ojs+garuda.
+	if stagesInclude(*stages, "garuda") {
+		ranks, err := sinta.ParseRankSet(*rank)
+		if err != nil {
+			log.Fatalf("GAGAL: %v", err)
+		}
+		if ranks == nil {
+			log.Printf("stage garuda: scope rank=all | refresh=%v | fixtures=%s",
+				*refresh, filepath.Join(filepath.Dir(*logPath), "garuda"))
+		} else {
+			log.Printf("stage garuda: scope rank=%v | refresh=%v | fixtures=%s",
+				ranks, *refresh, filepath.Join(filepath.Dir(*logPath), "garuda"))
+		}
+		gStart := time.Now()
+		garudaRes, err = garuda.RunGarudaStage(store, garuda.StageConfig{
+			Ranks:       ranks,
+			Refresh:     *refresh,
+			UserAgent:   *userAgent,
+			MinDelay:    *minDelay,
+			MaxDelay:    *maxDelay,
+			FixturesDir: filepath.Join(filepath.Dir(*logPath), "garuda"),
+			Logf:        log.Printf,
+		})
+		log.Printf("stage garuda durasi: %.1fs", time.Since(gStart).Seconds())
+		switch {
+		case err != nil:
+			log.Printf("stage garuda GAGAL: %v", err)
+			if stageErr == nil {
+				stageErr = err
+			}
+		case !garudaRes.Verified:
+			log.Printf("stage garuda BELUM LENGKAP: %s", garudaRes.VerifyMsg)
+			log.Printf("jalankan ulang command yang sama — resume mengulang hanya sub-fase yang gagal")
+			if stageErr == nil {
+				stageErr = fmt.Errorf("stage garuda belum lengkap: %s", garudaRes.VerifyMsg)
+			}
+		}
+	} else {
+		log.Println("stage garuda tidak diminta (-stages), dilewati")
+	}
+
 	if stagesInclude(*stages, "ojs") {
 		ranks, err := sinta.ParseRankSet(*rank)
 		if err != nil {
@@ -315,51 +364,6 @@ func main() {
 		}
 	} else {
 		log.Println("stage ojs tidak diminta (-stages), dilewati")
-	}
-
-	// ── Stage garuda (Q4 §9.1: wiring logika internal/garuda — doc 40) ─
-	// P0 (28 Okt, doc 44 §5): blok INI dipindah dari posisi paling akhir ke
-	// sini supaya urutan `all` = sinta → ojs → garuda → corpus → volume →
-	// pdf — corpus SELALU mendapat enrichment `garuda_oai_url` (prioritas
-	// E5) + `volume` mendapat `source_profile` pada run pertama DB baru.
-	if stagesInclude(*stages, "garuda") {
-		ranks, err := sinta.ParseRankSet(*rank)
-		if err != nil {
-			log.Fatalf("GAGAL: %v", err)
-		}
-		if ranks == nil {
-			log.Printf("stage garuda: scope rank=all | refresh=%v | fixtures=%s",
-				*refresh, filepath.Join(filepath.Dir(*logPath), "garuda"))
-		} else {
-			log.Printf("stage garuda: scope rank=%v | refresh=%v | fixtures=%s",
-				ranks, *refresh, filepath.Join(filepath.Dir(*logPath), "garuda"))
-		}
-		gStart := time.Now()
-		garudaRes, err = garuda.RunGarudaStage(store, garuda.StageConfig{
-			Ranks:       ranks,
-			Refresh:     *refresh,
-			UserAgent:   *userAgent,
-			MinDelay:    *minDelay,
-			MaxDelay:    *maxDelay,
-			FixturesDir: filepath.Join(filepath.Dir(*logPath), "garuda"),
-			Logf:        log.Printf,
-		})
-		log.Printf("stage garuda durasi: %.1fs", time.Since(gStart).Seconds())
-		switch {
-		case err != nil:
-			log.Printf("stage garuda GAGAL: %v", err)
-			if stageErr == nil {
-				stageErr = err
-			}
-		case !garudaRes.Verified:
-			log.Printf("stage garuda BELUM LENGKAP: %s", garudaRes.VerifyMsg)
-			log.Printf("jalankan ulang command yang sama — resume mengulang hanya sub-fase yang gagal")
-			if stageErr == nil {
-				stageErr = fmt.Errorf("stage garuda belum lengkap: %s", garudaRes.VerifyMsg)
-			}
-		}
-	} else {
-		log.Println("stage garuda tidak diminta (-stages), dilewati")
 	}
 
 	// ── Stage volume (doc 41 §13.7 K6 REVISED — driver Tahap 3) ─
