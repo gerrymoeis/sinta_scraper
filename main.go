@@ -36,7 +36,7 @@ func main() {
 	maxDelay := flag.Duration("max-delay", 3*time.Second, "delay maksimum global antar request")
 	userAgent := flag.String("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 sinta-scraper/0.1 (riset-akademik; gerry.23164@mhs.unesa.ac.id)", "header User-Agent — hibrida: prefix browser (filter server) + identitas & kontak asli")
 	// Output folder
-	dbPath := flag.String("db", "data/sinta.db", "path file SQLite output")
+	dbPath := flag.String("db", "", "path file SQLite output; KOSONG (default) = auto-unique per run: data/sinta-r<rank>-<run_id>.db (B1 — tak pernah menimpa file lama / anti-WrongDB); isi eksplisit utk resume produksi")
 	logPath := flag.String("log", "data/runs/{run_id}/log.txt", "path file log; {run_id} akan diganti dengan kode waktu run")
 	// Advanced Settings (optional)
 	baseURL := flag.String("base-url", "https://sinta.kemdiktisaintek.go.id/journals", "base URL SINTA Listing Jurnal")
@@ -126,6 +126,15 @@ func main() {
 	}
 	if *userAgent == "" {
 		log.Fatalf("GAGAL: -user-agent tidak boleh kosong")
+	}
+
+	// B1 (approve user 2 Des 2026): -db kosong → nama unik per run
+	// (rank + runID). Mencegah salah-file/WrongDB (file lama tak pernah
+	// ditimpa diam-diam) dan membuat tiap run per-rank otomatis punya
+	// DB terpisah. -db eksplisit = perilaku lama (resume produksi).
+	if *dbPath == "" {
+		*dbPath = fmt.Sprintf("data/sinta-r%s-%s.db",
+			strings.NewReplacer(",", "-", " ", "").Replace(*rank), runID)
 	}
 
 	log.Println("=========== CONFIG ===========")

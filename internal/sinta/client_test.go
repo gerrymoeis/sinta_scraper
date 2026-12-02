@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -239,5 +240,30 @@ func TestBuildURL(t *testing.T) {
 	}
 	if _, err := buildURL("https://x/y", "%%%rusak", 1); err == nil {
 		t.Error("extraQuery rusak harusnya mengembalikan error")
+	}
+}
+
+// TestInitFilterServerBlokir memastikan: POST filter yang dibalas TANPA
+// cookie (gejala rate-limit/blokir — run 2026-12-02: AWS WAF 403 +
+// 303-tanpa-cookie) menghasilkan pesan JUJUR berstatus HTTP + konteks
+// blokir, bukan klaim "cookie tidak ada" yang menyesatkan diagnosis.
+func TestInitFilterServerBlokir(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusSeeOther) // 303 TANPA Set-Cookie — server tak kooperatif
+	}))
+	defer srv.Close()
+
+	s, err := NewSession("test", "test-ua/1.0", 0, 0)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	err = s.InitFilter(srv.URL, "filter_accreditation[1]=1")
+	if err == nil {
+		t.Fatal("InitFilter: want error saat server balas 303 tanpa cookie, dapat nil")
+	}
+	for _, want := range []string{"HTTP 303", "diblokir/rate-limit"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("pesan error = %q, want memuat %q", err.Error(), want)
+		}
 	}
 }
