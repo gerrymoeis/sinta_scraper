@@ -477,7 +477,7 @@ func main() {
 		log.Println("stage corpus tidak diminta (-stages), dilewati")
 	}
 	if stagesInclude(*stages, "pdf") {
-		log.Println("[info] stage pdf belum diimplementasi (Fase D) — dilewati pada build ini")
+		log.Println("[info] stage pdf = DIBATALKAN (keputusan user 14 Okt 2026: ABORT full-text — doc 43 §1; slot fakenya dialihkan ke keyword extraction, sudah tuntas) — tidak dijalankan: tanpa GET, tanpa data baru")
 	}
 
 	log.Print(metrics.Default.Report())
