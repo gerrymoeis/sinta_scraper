@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sinta-scraper/internal/corpus"
@@ -14,10 +15,12 @@ import (
 	"sinta-scraper/internal/metrics"
 	"sinta-scraper/internal/ojs"
 	"sinta-scraper/internal/sinta"
+	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
 	"sinta-scraper/internal/volume"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -46,6 +49,7 @@ func main() {
 	sortKey := flag.Int("sort", 4, "kunci urutan SINTA via POST changesort (tersimpan di sesi; GET ?sort= diabaikan): 1=Impact 2=H5 3=H 4=Citations 5=Citations-5yr | 0=urutan default server (doc 19 Bagian 9)")
 	noDelay := flag.Bool("no-delay", false, "matikan jeda etika global (paksa min-delay=max-delay=0s) — HANYA untuk eksperimen/load-test terkontrol; risiko throttling/blokir ditanggung pengguna")
 	refresh := flag.Bool("refresh", false, "abaikan + wipe checkpoint: semua halaman discrape ulang, perubahan data terdeteksi & dicatat (doc 16)")
+	statusOnly := flag.Bool("status", false, "laporkan progres db (auto-detect / -db) + saran resume — 0 GET, TANPA artefak run baru, lalu keluar (Tahap 2a/2b)")
 	maxRepairRounds := flag.Int("max-repair-rounds", 6, "batas atas round repair fixpoint; round berhenti lebih awal bila plateau (+0 unik) atau unik==T0 (0 = default 6; -1 = one-pass pass-1 murni tanpa repair, mode ukur eksperimen L4 doc 28)")
 	repairFreeze := flag.Int("repair-freeze", 11, "soft-freeze: halaman 1..N ditahan dari refetch repair sebagai optimasi; otomatis dibuka (thaw) saat plateau lalu berhenti bila tetap +0 (0 = mati; doc 24 Tahap I2)")
 	altSort := flag.Int("alt-sort", 0, "sort alternatif fallback saat plateau repair (POST changesort in-place di sesi hidup): 0 = otomatis (bila -sort=5→s4, selain itu→s5), -1 = mati, 1..5 = eksplisit (sama dengan -sort = mati; doc 24 Tahap I3)")
@@ -55,6 +59,11 @@ func main() {
 	recoverMaxPages := flag.Int("recover-max-pages", 20, "cap total halaman partition selama publisher recovery — backstop, bukan sweep penuh (doc 27)")
 
 	flag.Parse()
+	// -status (Tahap 2b): handler AWAL sebelum setup log — nol GET, nol
+	// artefak run baru (folder/file log, metrics, run_id tak disentuh).
+	if *statusOnly {
+		os.Exit(runStatus(os.Stdout, os.Stderr, "data", *dbPath, *rank, *filterData, *extraQuery))
+	}
 	if *noDelay {
 		*minDelay = 0
 		*maxDelay = 0
@@ -72,6 +81,14 @@ func main() {
 	}
 	defer logFile.Close()
 	log.SetOutput(io.MultiWriter(os.Stdout, logFile))
+
+	// Stop graceful (Tahap 2e): sinyal ke-1 → stopflag (unit berjalan
+	// diselesaikan dulu → ringkasan → hint → exit 130); sinyal ke-2 →
+	// paksa exit 130. Diinstal SETELAH log siap supaya pesan stop ikut
+	// tertulis ke log file; handler = watchStopSignals (stop.go, teruji).
+	stopCh := make(chan os.Signal, 2)
+	signal.Notify(stopCh, os.Interrupt, syscall.SIGTERM)
+	go watchStopSignals(stopCh, log.Printf, os.Exit)
 
 	for _, err := range []error{
 		validStages(*stages),
@@ -128,13 +145,18 @@ func main() {
 		log.Fatalf("GAGAL: -user-agent tidak boleh kosong")
 	}
 
-	// B1 (approve user 2 Des 2026): -db kosong → nama unik per run
-	// (rank + runID). Mencegah salah-file/WrongDB (file lama tak pernah
-	// ditimpa diam-diam) dan membuat tiap run per-rank otomatis punya
-	// DB terpisah. -db eksplisit = perilaku lama (resume produksi).
+	// B1 (approve user 2 Des 2026) + AUTO-DETECT opsi a (Tahap 2c, approve
+	// user 3 Des 2026): -db kosong → kandidat terbaru dgn run_state —
+	// done → run BARU unik; running/failed/stopped/db-lama → RESUME kandidat
+	// itu (loud, idempoten); korup → run BARU + warning; tanpa kandidat →
+	// nama unik per run (mencegah WrongDB). -db eksplisit MENANG (perilaku
+	// lama, resume produksi).
 	if *dbPath == "" {
-		*dbPath = fmt.Sprintf("data/sinta-r%s-%s.db",
-			strings.NewReplacer(",", "-", " ", "").Replace(*rank), runID)
+		var note string
+		*dbPath, note = resolveRunDB("", "data", *rank, runID)
+		if note != "" {
+			log.Println(note)
+		}
 	}
 
 	log.Println("=========== CONFIG ===========")
@@ -201,9 +223,16 @@ func main() {
 		}
 		store = s
 		defer store.Close()
+		// Penanda run (Tahap 2a): status running ditulis SEBELUM stage
+		// apa pun; status akhir (done/failed) ditulis di blok exit di
+		// bawah — defer store.Close tidak jalan saat os.Exit, jadi
+		// penanda & checkpoint WAL ditutup eksplisit di sana.
+		if err := store.MarkRunStart(runID, *stages, *rank); err != nil {
+			log.Printf("[PERINGATAN] run_state tidak terisi (lanjut): %v", err)
+		}
 	}
 
-	if stagesInclude(*stages, "sinta") {
+	if stagesInclude(*stages, "sinta") && !stopflag.Stopped() {
 		sess, err := sinta.NewSession("sinta", *userAgent, *minDelay, *maxDelay)
 		if err != nil {
 			log.Fatalf("GAGAL: buat session: %v", err)
@@ -263,6 +292,8 @@ func main() {
 		if stageErr != nil {
 			log.Printf("stage sinta GAGAL: %v", stageErr)
 		}
+	} else if stagesInclude(*stages, "sinta") {
+		log.Println("stage sinta dilewati — stop diminta")
 	} else {
 		log.Println("stage sinta tidak diminta (-stages), dilewati")
 	}
@@ -276,7 +307,7 @@ func main() {
 	// volume no_canonical semua (exit=1). Urutan `all` kini:
 	// sinta → garuda → ojs → corpus → volume → pdf — semua dependency
 	// terpenuhi: garuda←sinta · ojs←garuda · corpus/volume←ojs+garuda.
-	if stagesInclude(*stages, "garuda") {
+	if stagesInclude(*stages, "garuda") && !stopflag.Stopped() {
 		ranks, err := sinta.ParseRankSet(*rank)
 		if err != nil {
 			log.Fatalf("GAGAL: %v", err)
@@ -305,18 +336,23 @@ func main() {
 			if stageErr == nil {
 				stageErr = err
 			}
+		case stopflag.Stopped() && !garudaRes.Verified:
+			log.Printf("stage garuda DIHENTIKAN (stop diminta): %s", garudaRes.VerifyMsg)
 		case !garudaRes.Verified:
 			log.Printf("stage garuda BELUM LENGKAP: %s", garudaRes.VerifyMsg)
-			log.Printf("jalankan ulang command yang sama — resume mengulang hanya sub-fase yang gagal")
+			log.Printf("resume: hanya sub-fase garuda yang gagal yang diulang — jalankan: %s",
+				resumeCommand(os.Args, *dbPath))
 			if stageErr == nil {
 				stageErr = fmt.Errorf("stage garuda belum lengkap: %s", garudaRes.VerifyMsg)
 			}
 		}
+	} else if stagesInclude(*stages, "garuda") {
+		log.Println("stage garuda dilewati — stop diminta")
 	} else {
 		log.Println("stage garuda tidak diminta (-stages), dilewati")
 	}
 
-	if stagesInclude(*stages, "ojs") {
+	if stagesInclude(*stages, "ojs") && !stopflag.Stopped() {
 		ranks, err := sinta.ParseRankSet(*rank)
 		if err != nil {
 			log.Fatalf("GAGAL: %v", err)
@@ -349,9 +385,12 @@ func main() {
 			if stageErr == nil {
 				stageErr = ojsErr
 			}
+		case stopflag.Stopped() && !ojsRes.Verified:
+			log.Printf("stage ojs DIHENTIKAN (stop diminta): %s", ojsRes.VerifyMsg)
 		case !ojsRes.Verified:
 			log.Printf("stage ojs BELUM LENGKAP: %s", ojsRes.VerifyMsg)
-			log.Printf("jalankan ulang command yang sama — resume mengulang hanya jurnal tanpa SOURCE_RESOLVED")
+			log.Printf("resume: hanya jurnal tanpa SOURCE_RESOLVED yang diulang — jalankan: %s",
+				resumeCommand(os.Args, *dbPath))
 			if stageErr == nil {
 				stageErr = fmt.Errorf("stage ojs belum lengkap: %s", ojsRes.VerifyMsg)
 			}
@@ -362,12 +401,14 @@ func main() {
 				ojsRes.FeesFound, ojsRes.NoFeePage, ojsRes.PolicyGET, ojsRes.PolicyErr)
 			log.Printf("[RINGKASAN] ojs      : verifikasi %s", ojsRes.VerifyMsg)
 		}
+	} else if stagesInclude(*stages, "ojs") {
+		log.Println("stage ojs dilewati — stop diminta")
 	} else {
 		log.Println("stage ojs tidak diminta (-stages), dilewati")
 	}
 
 	// ── Stage volume (doc 41 §13.7 K6 REVISED — driver Tahap 3) ─
-	if stagesInclude(*stages, "volume") {
+	if stagesInclude(*stages, "volume") && !stopflag.Stopped() {
 		ranks, err := sinta.ParseRankSet(*rank)
 		if err != nil {
 			log.Fatalf("GAGAL: %v", err)
@@ -398,9 +439,12 @@ func main() {
 			if stageErr == nil {
 				stageErr = volErr
 			}
+		case stopflag.Stopped() && !volRes.Verified:
+			log.Printf("stage volume DIHENTIKAN (stop diminta): %s", volRes.VerifyMsg)
 		case !volRes.Verified:
 			log.Printf("stage volume BELUM LENGKAP: %s", volRes.VerifyMsg)
-			log.Printf("jalankan ulang command yang sama — resume mengulang hanya jurnal tanpa is_complete=1")
+			log.Printf("resume: hanya jurnal tanpa is_complete=1 yang diulang — jalankan: %s",
+				resumeCommand(os.Args, *dbPath))
 			if stageErr == nil {
 				stageErr = fmt.Errorf("stage volume belum lengkap: %s", volRes.VerifyMsg)
 			}
@@ -411,12 +455,14 @@ func main() {
 				volRes.NoCanonical, volRes.NoISSN, volRes.ArchiveGET, volRes.CrossrefGET, volRes.TOCGET)
 			log.Printf("[RINGKASAN] volume  : verifikasi %s", volRes.VerifyMsg)
 		}
+	} else if stagesInclude(*stages, "volume") {
+		log.Println("stage volume dilewati — stop diminta")
 	} else {
 		log.Println("stage volume tidak diminta (-stages), dilewati")
 	}
 
 	// ── Stage corpus PASS 1 (doc 43 §5.3 — driver Tahap 3 rekomendasi) ──
-	if stagesInclude(*stages, "corpus") {
+	if stagesInclude(*stages, "corpus") && !stopflag.Stopped() {
 		ranks, err := sinta.ParseRankSet(*rank)
 		if err != nil {
 			log.Fatalf("GAGAL: %v", err)
@@ -447,9 +493,12 @@ func main() {
 			if stageErr == nil {
 				stageErr = corpusErr
 			}
+		case stopflag.Stopped() && !corpusRes.Verified:
+			log.Printf("stage corpus DIHENTIKAN (stop diminta): %s", corpusRes.VerifyMsg)
 		case !corpusRes.Verified:
 			log.Printf("stage corpus BELUM LENGKAP: %s", corpusRes.VerifyMsg)
-			log.Printf("jalankan ulang command yang sama — resume mengulang hanya jurnal tanpa artikel complete")
+			log.Printf("resume: hanya jurnal tanpa artikel complete yang diulang — jalankan: %s",
+				resumeCommand(os.Args, *dbPath))
 			if stageErr == nil {
 				stageErr = fmt.Errorf("stage corpus belum lengkap: %s", corpusRes.VerifyMsg)
 			}
@@ -464,7 +513,7 @@ func main() {
 			log.Printf("[RINGKASAN] corpus  : verifikasi %s", corpusRes.VerifyMsg)
 		}
 		// ── Pass 2 otomatis (doc 43 §5.3: jalan bila pass 1 tuntas — 0 GET) ──
-		if corpusErr == nil {
+		if corpusErr == nil && !stopflag.Stopped() {
 			tfStart := time.Now()
 			tfidfRes, tfErr := corpus.RunTFIDF(store, corpus.DefaultKeywordsDir, log.Printf)
 			log.Printf("stage corpus pass2 durasi: %.1fs", time.Since(tfStart).Seconds())
@@ -474,6 +523,8 @@ func main() {
 				if stageErr == nil {
 					stageErr = tfErr
 				}
+			case stopflag.Stopped() && !tfidfRes.Verified:
+				log.Printf("stage corpus pass2 DIHENTIKAN (stop diminta): %s", tfidfRes.VerifyMsg)
 			case !tfidfRes.Verified:
 				log.Printf("stage corpus pass2 BELUM LENGKAP: %s", tfidfRes.VerifyMsg)
 				if stageErr == nil {
@@ -485,7 +536,11 @@ func main() {
 					tfidfRes.Docs, tfidfRes.Candidates, tfidfRes.Tagged, tfidfRes.NoSignal,
 					tfidfRes.SnapshotVersion, tfidfRes.SnapshotReused)
 			}
+		} else if corpusErr == nil {
+			log.Println("stage corpus pass2 (tfidf) dilewati — stop diminta")
 		}
+	} else if stagesInclude(*stages, "corpus") {
+		log.Println("stage corpus dilewati — stop diminta")
 	} else {
 		log.Println("stage corpus tidak diminta (-stages), dilewati")
 	}
@@ -569,6 +624,8 @@ func main() {
 		switch {
 		case sintaRes.Verified:
 			verif = "VERIFIED_COMPLETE"
+		case strings.HasPrefix(sintaRes.VerifyMsg, "STOPPED"):
+			verif = "DIHENTIKAN (stop user)"
 		case strings.HasPrefix(sintaRes.VerifyMsg, "GAGAL-FILTER"):
 			verif = "GAGAL-FILTER"
 		case strings.HasPrefix(sintaRes.VerifyMsg, "INCOMPLETE"):
@@ -598,7 +655,7 @@ func main() {
 		if !sintaRes.Verified && sintaRes.VerifyMsg != "" {
 			log.Printf("[RINGKASAN] verifikasi detail: %s", sintaRes.VerifyMsg)
 		}
-	} else {
+	} else if !stopflag.Stopped() {
 		log.Print("[RINGKASAN] stage sinta : tidak ada hasil (lihat error/GAGAL di atas)")
 	}
 	if garudaRes != nil {
@@ -610,11 +667,14 @@ func main() {
 			garudaRes.ViewProses, garudaRes.ViewSkip, garudaRes.ViewNotFound, garudaRes.ViewLink,
 			garudaRes.ViewSubj, garudaRes.ViewPrint, garudaRes.ViewErr)
 		verif := "GAGAL"
-		if garudaRes.Verified {
+		switch {
+		case garudaRes.Verified:
 			verif = "VERIFIED_COMPLETE"
+		case strings.HasPrefix(garudaRes.VerifyMsg, "STOPPED"):
+			verif = "DIHENTIKAN (stop user)"
 		}
 		log.Printf("[RINGKASAN] garuda   : verifikasi %s — %s", verif, garudaRes.VerifyMsg)
-	} else if stagesInclude(*stages, "garuda") {
+	} else if stagesInclude(*stages, "garuda") && !stopflag.Stopped() {
 		log.Print("[RINGKASAN] garuda   : tidak ada hasil (lihat error/GAGAL di atas)")
 	}
 	if st, ok := metrics.Default.Export()["sinta"]; ok && st.Requests > 0 {
@@ -629,13 +689,51 @@ func main() {
 	log.Printf("[RINGKASAN] metrik   : %s", metricsPath)
 	log.Print("══════════════════════════════════════════════════════════════")
 
-	// ── Exit code jujur ───────────────────────────────────────────────
-	if stageErr != nil {
-		os.Exit(1)
+	// ── Penanda run + exit code jujur (Tahap 2a/2c/2e) ────────────────
+	// MarkRunEnd SEBELUM os.Exit (defer tak jalan saat os.Exit) + Close
+	// eksplisit supaya WAL ke-checkpoint. status: done bila tuntas;
+	// failed bila stageErr/halaman gagal; stopped bila stop user (2e) —
+	// urutan & exit code = runEndStatus/exitCodeRun (stop.go, teruji).
+	// Jalur log.Fatalf di atas menyisakan "running" — resume aman
+	// (idempoten), bukan data korup.
+	pagesFailed := 0
+	if sintaRes != nil {
+		pagesFailed = sintaRes.PagesFailed
 	}
-	if sintaRes != nil && sintaRes.PagesFailed > 0 {
-		log.Printf("jalankan ulang command yang sama — checkpoint akan mengulang hanya %d halaman yang gagal", sintaRes.PagesFailed)
-		os.Exit(1)
+	stopped := stopflag.Stopped()
+	if store != nil {
+		status, detail := runEndStatus(stageErr, stopped, pagesFailed)
+		if err := store.MarkRunEnd(status, detail); err != nil {
+			log.Printf("[PERINGATAN] run_state akhir tidak terisi: %v", err)
+		}
+	}
+	switch code := exitCodeRun(stageErr, stopped, pagesFailed); code {
+	case 0:
+		// tuntas — defer store.Close() jalan normal (exit 0)
+	case 130:
+		// Stop graceful (Tahap 2e): ringkasan singkat + hint resume konkret.
+		log.Printf("[STOP] berhenti atas permintaan user — unit terakhir selesai, data aman (checkpoint idempoten, wal ter-checkpoint)")
+		log.Printf("[STOP] cek kelengkapan kapan pun: %s -status", filepath.Base(os.Args[0]))
+		log.Printf("[STOP] lanjutkan run ini: %s", resumeCommand(os.Args, *dbPath))
+		if store != nil {
+			store.Close() // defer tak jalan saat os.Exit — checkpoint WAL di sini
+		}
+		os.Exit(130)
+	default: // 1
+		// Hint resume (Tahap 2d): cabang exit=1 tadinya tanpa saran —
+		// kini command konkret dgn -db terkunci (stage !Verified sudah
+		// mencetak hint spesifiknya masing-masing di atas).
+		if stageErr != nil {
+			log.Printf("resume: perbaiki penyebab error di atas lalu jalankan: %s",
+				resumeCommand(os.Args, *dbPath))
+		} else {
+			log.Printf("resume: checkpoint mengulang hanya %d halaman yang gagal — jalankan: %s",
+				pagesFailed, resumeCommand(os.Args, *dbPath))
+		}
+		if store != nil {
+			store.Close() // defer tak jalan saat os.Exit — checkpoint WAL di sini
+		}
+		os.Exit(code)
 	}
 }
 

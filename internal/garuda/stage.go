@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
 )
 
@@ -70,7 +71,10 @@ func RunGarudaStage(store *storage.Store, cfg StageConfig) (*StageReport, error)
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	rep := &StageReport{}
+	// Harvest & Map diinisialisasi sejak awal: gerbang stop (Tahap 2e) bisa
+	// mengembalikan rep SEBELUM sub-fase berjalan — ringkasan main tidak
+	// boleh nil-deref.
+	rep := &StageReport{Harvest: &HarvestReport{}, Map: &MapReport{}}
 
 	// ---- 0. target (scope -rank) ---------------------------------------
 	targets, err := store.HarvestTargetsRank(cfg.Ranks)
@@ -103,6 +107,9 @@ func RunGarudaStage(store *storage.Store, cfg StageConfig) (*StageReport, error)
 	rep.Harvest = hrep
 	logf("[garuda] harvest: matched=%d not_found=%d ambiguous=%d skip(resume)=%d error=%d",
 		hrep.Matched, hrep.NotFound, hrep.Ambiguous, hrep.Skipped, hrep.Errors)
+	if stopGerbangFase(rep, "sub-fase 1 (harvest)", logf) {
+		return rep, nil
+	}
 
 	// ---- 2. subject_map + harmonisasi ----------------------------------
 	logf("[garuda] sub-fase 2: build subject_map + harmonisasi")
@@ -113,11 +120,17 @@ func RunGarudaStage(store *storage.Store, cfg StageConfig) (*StageReport, error)
 	rep.Map = mrep
 	logf("[garuda] canonical: terisi=%d NO_SUBJECT=%d LOW_EVIDENCE=%d | GET /area=%v | unknown=%v",
 		mrep.Filled, mrep.NoSubject, mrep.LowEvidence, mrep.FetchedArea, mrep.UnknownLabels)
+	if stopGerbangFase(rep, "sub-fase 2 (subject_map)", logf) {
+		return rep, nil
+	}
 
 	// ---- 3. sync fill-if-absent → journals ------------------------------
 	logf("[garuda] sub-fase 3: sinkronisasi fill-if-absent ke journals")
 	if err := stageSync(store, cfg.Ranks, rep, logf); err != nil {
 		return nil, err
+	}
+	if stopGerbangFase(rep, "sub-fase 3 (sync)", logf) {
+		return rep, nil
 	}
 
 	// ---- 4. view (opsi B) -----------------------------------------------
@@ -125,12 +138,29 @@ func RunGarudaStage(store *storage.Store, cfg StageConfig) (*StageReport, error)
 	if err := stageView(store, c, cfg, rep, logf); err != nil {
 		return nil, err
 	}
+	if stopGerbangFase(rep, "sub-fase 4 (view)", logf) {
+		return rep, nil
+	}
 
 	// ---- 5. verifikasi jujur --------------------------------------------
 	if err := stageVerify(store, cfg.Ranks, rep, logf); err != nil {
 		return nil, err
 	}
 	return rep, nil
+}
+
+// stopGerbangFase = gerbang stop ANTAR sub-fase garuda (Tahap 2e): true bila
+// stop diminta — rep di-set STOPPED (Verified=false) dan fase berikutnya TIDAK
+// dijalankan; caller cukup `return rep, nil`. Fase yang sedang berjalan tetap
+// tuntas (unit = sub-fase), sehingga tidak ada data setengah-jadi.
+func stopGerbangFase(rep *StageReport, fase string, logf func(string, ...any)) bool {
+	if !stopflag.Stopped() {
+		return false
+	}
+	rep.Verified = false
+	rep.VerifyMsg = fmt.Sprintf("STOPPED — permintaan user di %s; fase berikutnya belum dijalankan (resume mengulang yang belum)", fase)
+	logf("[garuda] %s", rep.VerifyMsg)
+	return true
 }
 
 // stageSync = sub-fase 3: subject canonical & garuda_url capture → journals
@@ -193,6 +223,12 @@ func stageView(store *storage.Store, c *Client, cfg StageConfig, rep *StageRepor
 		return fmt.Errorf("view: baca target: %w", err)
 	}
 	for _, t := range targets {
+		if stopflag.Stopped() {
+			// Stop graceful (Tahap 2e): unit view berjalan (satu jurnal,
+			// flag VIEW_DONE) tuntas — sisa target tak disentuh; gerbang
+			// sub-fase 4 di RunGarudaStage membalikkan rep jadi STOPPED.
+			break
+		}
 		if !cfg.Refresh && (t.ViewDone || t.LinkNow) {
 			rep.ViewSkip++
 			continue

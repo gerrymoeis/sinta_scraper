@@ -229,6 +229,22 @@ CREATE TABLE IF NOT EXISTS subject_map (
 	built_at       TEXT NOT NULL,
 	UNIQUE(source_system, source_key)
 );
+
+-- Penanda run TERAKHIR per DB (Tahap 2a — C resume adaptif): satu baris
+-- id=1, ditulis MarkRunStart saat run mulai + MarkRunEnd sebelum exit.
+-- Satu-satunya cara jujur menilai kelengkapan dari luar TANPA GET (total
+-- halaman server tak pernah disimpan di DB). Tanpa tabel ini (db lama)
+-- status = "unknown" → auto-detect memilih resume (aman, idempoten).
+CREATE TABLE IF NOT EXISTS run_state (
+	id          INTEGER PRIMARY KEY CHECK (id = 1),
+	status      TEXT NOT NULL,                 -- running|done|failed|stopped
+	run_id      TEXT NOT NULL DEFAULT '',
+	stages      TEXT NOT NULL DEFAULT '',
+	rank        TEXT NOT NULL DEFAULT '',
+	started_at  TEXT NOT NULL,                 -- RFC3339 UTC
+	finished_at TEXT NOT NULL DEFAULT '',      -- "" selama running
+	detail      TEXT NOT NULL DEFAULT ''       -- pesan verifikasi/kegagalan
+);
 `
 
 type Store struct {

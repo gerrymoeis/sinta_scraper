@@ -3,6 +3,7 @@ package corpus
 import (
 	"path/filepath"
 	"sinta-scraper/internal/sinta"
+	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
 	"strings"
 	"testing"
@@ -265,6 +266,70 @@ func TestFetchListRecordsCap(t *testing.T) {
 
 // TestStageCorpusHappyPath — j1 OAI resumable 2 halaman + merge crossref ·
 // j4 noRecordsMatch jujur → VERIFIED=true (OAIEmpty bukan masalah).
+// TestStageCorpusStopGraceful — Tahap 2e: (a) stop saat awal stage → gate
+// loop di unit ke-0 → STOPPED tanpa GET; (b) stop dipicu di log target →
+// unit ke-0 tak diproses → STOPPED "setelah 0/N".
+func TestStageCorpusStopGraceful(t *testing.T) {
+	totalHits := func(m *mockGetter) int {
+		n := 0
+		for _, c := range m.hits {
+			n += c
+		}
+		return n
+	}
+
+	t.Run("sebelum mulai", func(t *testing.T) {
+		stopflag.Reset()
+		defer stopflag.Reset()
+		stopflag.Request()
+		st := seedCorpusDB(t, false, false)
+
+		g := corpusMock()
+		rep, err := RunCorpusStage(st, StageConfig{Client: g})
+		if err != nil {
+			t.Fatalf("RunCorpusStage: %v", err)
+		}
+		if rep.Verified {
+			t.Error("Verified = true saat stop")
+		}
+		if !strings.HasPrefix(rep.VerifyMsg, "STOPPED") {
+			t.Errorf("VerifyMsg = %q — mau diawali STOPPED", rep.VerifyMsg)
+		}
+		if rep.Processed != 0 {
+			t.Errorf("Processed = %d — unit ke-0 tak boleh diproses", rep.Processed)
+		}
+		if n := totalHits(g); n != 0 {
+			t.Errorf("GET = %d — mau 0", n)
+		}
+	})
+
+	t.Run("di tengah", func(t *testing.T) {
+		stopflag.Reset()
+		defer stopflag.Reset()
+		st := seedCorpusDB(t, false, false)
+
+		g := corpusMock()
+		logf := func(format string, args ...any) {
+			if strings.Contains(format, "[corpus] target =") {
+				stopflag.Request()
+			}
+		}
+		rep, err := RunCorpusStage(st, StageConfig{Client: g, Logf: logf})
+		if err != nil {
+			t.Fatalf("RunCorpusStage: %v", err)
+		}
+		if rep.Verified {
+			t.Error("Verified = true saat stop")
+		}
+		if !strings.Contains(rep.VerifyMsg, "setelah 0/") {
+			t.Errorf("VerifyMsg = %q — mau menyebut 0 unit diproses", rep.VerifyMsg)
+		}
+		if n := totalHits(g); n != 0 {
+			t.Errorf("GET = %d — mau 0", n)
+		}
+	})
+}
+
 func TestStageCorpusHappyPath(t *testing.T) {
 	st := seedCorpusDB(t, false, false) // j1 + j4 saja (j2/j3 = test kategori jujur)
 	m := corpusMock()

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
 )
 
@@ -53,6 +54,12 @@ func HarvestSubjects(store *storage.Store, c *Client, targets []storage.HarvestT
 
 	rep := &HarvestReport{}
 	for i, t := range targets {
+		if stopflag.Stopped() {
+			// Stop graceful (Tahap 2e): unit harvest berjalan (satu jurnal,
+			// sudah ditandai via SetPhase2) tuntas — sisa target tak disentuh;
+			// gerbang sub-fase 1 di stage membalikkan rep jadi STOPPED.
+			break
+		}
 		if !opt.Refresh {
 			switch state[t.ID] {
 			case PhaseMatched, PhaseSearchDone:

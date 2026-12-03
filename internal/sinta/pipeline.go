@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sinta-scraper/internal/stopflag"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,6 +91,15 @@ func RunSintaStage(sess *Session, store JournalStore, cfg StageConfig) (*StageRe
 		logf = func(string, ...any) {}
 	}
 	res := &StageResult{}
+
+	// Stop graceful (Tahap 2e): gerbang ATAS — sebelum POST filter & fetch
+	// apa pun (0 fetch), pesan jujur.
+	if stopflag.Stopped() {
+		res.Verified = false
+		res.VerifyMsg = "STOPPED — permintaan stop sebelum stage sinta mulai (0 fetch)"
+		logf("[stage sinta] %s", res.VerifyMsg)
+		return res, nil
+	}
 
 	// 1. POST filter (no-op bila "" — mode all atau mode query)
 	if err := sess.InitFilter(cfg.BaseURL, cfg.FilterData); err != nil {
@@ -196,7 +206,15 @@ func RunSintaStage(sess *Session, store JournalStore, cfg StageConfig) (*StageRe
 	}()
 	go func() { // dispatcher
 		defer close(jobs)
-		for _, page := range pending {
+		for pi, page := range pending {
+			if stopflag.Stopped() {
+				// Stop graceful (Tahap 2e): berhenti mengantre halaman baru
+				// — worker menghabiskan halaman yang sudah diambil lalu
+				// keluar; sisa diambil oleh resume (checkpoint idempoten).
+				logf("[stage sinta] stop diminta — %d halaman tersisa tidak diambil (resume mengulangnya)",
+					len(pending)-pi)
+				return
+			}
 			select {
 			case jobs <- page:
 			case <-ctx.Done(): // berhenti antre; worker menghabiskan sisa lalu keluar
@@ -233,6 +251,18 @@ func RunSintaStage(sess *Session, store JournalStore, cfg StageConfig) (*StageRe
 	}
 	if dbErr != nil {
 		return nil, dbErr // kegagalan DB = sistemik → hentikan run
+	}
+
+	// Stop graceful (Tahap 2e): unit in-flight (halaman yang sedang diambil)
+	// sudah tuntas & tersimpan — jangan mulai repair/recovery (fetch baru);
+	// verifikasi diganti STOPPED di bawah.
+	if stopflag.Stopped() {
+		res.UniqueIDs = res.uniqueIDs() // field ekspor diisi sebelum return — RINGKASAN main mencetaknya
+		res.Verified = false
+		res.VerifyMsg = fmt.Sprintf("STOPPED — permintaan user; %d halaman disimpan (%d dilewati checkpoint), sisa tidak diambil (resume idempoten)",
+			res.PagesSaved, res.PagesSkipped)
+		logf("[stage sinta] %s", res.VerifyMsg)
+		return res, nil
 	}
 
 	// 5. Perbaikan defisit — FIXPOINT + SOFT-FREEZE + FALLBACK ALT-SORT
@@ -279,7 +309,9 @@ func RunSintaStage(sess *Session, store JournalStore, cfg StageConfig) (*StageRe
 	// Alt-sort me-reset pad ke ±1: urutan baru → dupPages baru.
 	regionPad := 1
 	fullRun := cfg.MaxPages == 0 && res.PagesSkipped == 0 && res.PagesFailed == 0
-	for round := 1; fullRun && len(res.dupPages) > 0 &&
+	// Stop graceful (Tahap 2e): stop TIDAK memotong round yang sedang
+	// berjalan (unit = round, selesai dulu) — hanya mencegah round BARU.
+	for round := 1; fullRun && !stopflag.Stopped() && len(res.dupPages) > 0 &&
 		res.uniqueIDs() < res.TotalRecords && round <= maxRounds; round++ {
 		var regFull []int
 		if regionPad >= 3 {
@@ -468,7 +500,13 @@ func RunSintaStage(sess *Session, store JournalStore, cfg StageConfig) (*StageRe
 				pagesLeft := maxPages
 				logf("[recovery] %d missing ID dari katalog → %d partisi (cap %d halaman)",
 					len(missing), len(affs), maxPages)
-				for _, aff := range affs {
+				for ai, aff := range affs {
+					if stopflag.Stopped() {
+						// Stop graceful (Tahap 2e): unit = satu partisi yang
+						// sedang diproses (selesai dulu); sisa tak diambil.
+						logf("[recovery] stop diminta — %d partisi tersisa tidak diambil", len(affs)-ai)
+						break
+					}
 					if pagesLeft <= 0 {
 						logf("[recovery] cap %d halaman habis — %d missing tersisa", maxPages, len(missing))
 						break
@@ -492,10 +530,16 @@ func RunSintaStage(sess *Session, store JournalStore, cfg StageConfig) (*StageRe
 	}
 
 	// 6. Verifikasi berbasis ID UNIK (doc 19 Bagian 9.1): JournalsSaved
-	//    (jumlah kartu diproses) VACUOUS — duplikat offset kehilangan terbukti
+	//    (jumlah kartu diproses) VACOUS — duplikat offset kehilangan terbukti
 	//    di T10 (261 kartu ≠ 261 unik). Pembanding = |ID unik| vs Total
 	//    Records (angka T0, auto-detect per run).
 	switch {
+	case stopflag.Stopped():
+		// Stop graceful (Tahap 2e): stop tiba saat repair/T0/recovery —
+		// verifikasi diganti kontrak STOPPED (bukan INCOMPLETE/GAGAL palsu).
+		res.Verified = false
+		res.VerifyMsg = fmt.Sprintf("STOPPED — permintaan user; %d halaman disimpan, unik %d/%d server (resume melanjutkan; halaman gagal diulang)",
+			res.PagesSaved, res.UniqueIDs, res.TotalRecords)
 	case cfg.MaxPages > 0:
 		res.VerifyMsg = fmt.Sprintf("dilewati (run penuh tidak diminta, -max-pages=%d); server=%d, unik run ini=%d",
 			cfg.MaxPages, res.TotalRecords, res.UniqueIDs)
@@ -579,6 +623,8 @@ func RunSintaStage(sess *Session, store JournalStore, cfg StageConfig) (*StageRe
 	// tetap kelas status lama (GAGAL-*, dilewati/resume = BERHASIL).
 	status := "BERHASIL"
 	switch {
+	case strings.HasPrefix(res.VerifyMsg, "STOPPED"):
+		status = "DIHENTIKAN (stop user)"
 	case res.PagesFailed > 0:
 		status = fmt.Sprintf("GAGAL-SEBAGIAN (%d halaman gagal)", res.PagesFailed)
 	case strings.HasPrefix(res.VerifyMsg, "GAGAL-FILTER"):

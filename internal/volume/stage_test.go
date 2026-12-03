@@ -3,6 +3,7 @@ package volume
 import (
 	"path/filepath"
 	"sinta-scraper/internal/sinta"
+	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
 	"strings"
 	"testing"
@@ -132,6 +133,72 @@ func itoaT(n int) string {
 func crossrefURL(issn string) string {
 	return "https://api.crossref.org/journals/" + issn +
 		"/works?rows=1000&sort=published&order=desc&select=volume,issue,published"
+}
+
+// TestStageVolumeStopGraceful — Tahap 2e: (a) stop saat awal stage → gate
+// loop di unit ke-0 → STOPPED tanpa GET; (b) stop dipicu di log target →
+// unit ke-0 tak diproses → STOPPED "setelah 0/N".
+func TestStageVolumeStopGraceful(t *testing.T) {
+	t.Run("sebelum mulai", func(t *testing.T) {
+		stopflag.Reset()
+		defer stopflag.Reset()
+		stopflag.Request()
+		st, err := storage.Open(filepath.Join(t.TempDir(), "stop.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer st.Close()
+		seedVolume(t, st, 1, "open-journal-systems", "https://j1.test", "")
+
+		f := &fakeGetter{responses: map[string]fakeResp{}}
+		rep, err := RunVolumeStage(st, StageConfig{Client: f, RetryDelay: 0})
+		if err != nil {
+			t.Fatalf("RunVolumeStage: %v", err)
+		}
+		if rep.Verified {
+			t.Error("Verified = true saat stop")
+		}
+		if !strings.HasPrefix(rep.VerifyMsg, "STOPPED") {
+			t.Errorf("VerifyMsg = %q — mau diawali STOPPED", rep.VerifyMsg)
+		}
+		if rep.Processed != 0 {
+			t.Errorf("Processed = %d — unit ke-0 tak boleh diproses", rep.Processed)
+		}
+		if f.gets != 0 {
+			t.Errorf("GET = %d — mau 0", f.gets)
+		}
+	})
+
+	t.Run("di tengah", func(t *testing.T) {
+		stopflag.Reset()
+		defer stopflag.Reset()
+		st, err := storage.Open(filepath.Join(t.TempDir(), "stop2.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer st.Close()
+		seedVolume(t, st, 1, "open-journal-systems", "https://j1.test", "")
+
+		f := &fakeGetter{responses: map[string]fakeResp{}}
+		logf := func(format string, args ...any) {
+			if strings.Contains(format, "[volume] target =") {
+				stopflag.Request()
+			}
+		}
+		rep, err := RunVolumeStage(st, StageConfig{Client: f, RetryDelay: 0, Logf: logf})
+		if err != nil {
+			t.Fatalf("RunVolumeStage: %v", err)
+		}
+		if rep.Verified {
+			t.Error("Verified = true saat stop")
+		}
+		if !strings.Contains(rep.VerifyMsg, "setelah 0/") {
+			t.Errorf("VerifyMsg = %q — mau menyebut 0 unit diproses", rep.VerifyMsg)
+		}
+		if f.gets != 0 {
+			t.Errorf("GET = %d — mau 0", f.gets)
+		}
+	})
 }
 
 // TestStageVolumeHappyOJS — archive 2 halaman (offset) + Crossref H17 +

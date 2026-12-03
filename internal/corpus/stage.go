@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
 )
 
@@ -130,6 +131,16 @@ func RunCorpusStage(store *storage.Store, cfg StageConfig) (*StageReport, error)
 	logf("[corpus] target = %d baris (refresh=%v volN=%d scopeJurnal=%d)", len(targets), cfg.Refresh, volN, len(cfg.JournalIDs))
 
 	for i := range targets {
+		if stopflag.Stopped() {
+			// Stop graceful (Tahap 2e): unit berjalan (jurnal ke-i) sudah
+			// tuntas — berhenti sebelum unit berikutnya; verify diganti
+			// STOPPED (stageVerify dilewati — hitungan sengaja tak dinilai).
+			rep.Verified = false
+			rep.VerifyMsg = fmt.Sprintf("STOPPED — permintaan user setelah %d/%d jurnal; sisanya belum diproses (resume mengulang yang belum)",
+				i, rep.Target)
+			logf("[corpus] %s", rep.VerifyMsg)
+			return rep, nil
+		}
 		t := &targets[i]
 		if !cfg.Refresh && t.Complete {
 			rep.Skip++

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sinta-scraper/internal/stopflag"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -289,6 +290,81 @@ func TestRunSintaStageGagalSebagian(t *testing.T) {
 	if store.checklist["rank-1"][2] {
 		t.Error("halaman 2 tidak boleh tercentang")
 	}
+}
+
+// TestRunSintaStageStop — Tahap 2e: (a) stop SEBELUM stage → 0 fetch
+// (tanpa POST filter pun); (b) stop DI TENGAH pass-1 (setelah halaman 1) →
+// dispatcher berhenti antre, halaman in-flight tuntas, repair dilewati,
+// VerifyMsg diawali STOPPED, halaman 2 tak diambil.
+func TestRunSintaStageStop(t *testing.T) {
+	t.Run("sebelum mulai", func(t *testing.T) {
+		stopflag.Reset()
+		defer stopflag.Reset()
+		stopflag.Request()
+		srv, posts, gets := serveListing(t)
+		store := newFakeStore()
+		form, _ := BuildFilterForm("1")
+		res, err := RunSintaStage(newTestSession(t), store, StageConfig{
+			BaseURL: srv.URL, FilterData: form, RunKey: "rank-1", Logf: t.Logf,
+		})
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if res.Verified {
+			t.Error("Verified = true saat stop")
+		}
+		if !strings.HasPrefix(res.VerifyMsg, "STOPPED") {
+			t.Errorf("VerifyMsg = %q — mau diawali STOPPED", res.VerifyMsg)
+		}
+		if *posts != 0 || *gets != 0 {
+			t.Errorf("POST=%d GET=%d — mau 0/0 (tanpa fetch sama sekali)", *posts, *gets)
+		}
+	})
+
+	t.Run("di tengah pass-1", func(t *testing.T) {
+		stopflag.Reset()
+		defer stopflag.Reset()
+		srv, posts, gets := serveListing(t) // 2 halaman
+		store := newFakeStore()
+		form, _ := BuildFilterForm("1")
+		// Stop dipicu setelah halaman 1 tersimpan (log "worker pool" =
+		// tepat sebelum dispatcher mulai mengantre halaman 2..N).
+		logf := func(format string, args ...any) {
+			if strings.Contains(format, "worker pool") {
+				stopflag.Request()
+			}
+		}
+		res, err := RunSintaStage(newTestSession(t), store, StageConfig{
+			BaseURL: srv.URL, FilterData: form, RunKey: "rank-1", Logf: logf,
+		})
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if res.Verified {
+			t.Error("Verified = true saat stop")
+		}
+		if !strings.HasPrefix(res.VerifyMsg, "STOPPED") {
+			t.Errorf("VerifyMsg = %q — mau diawali STOPPED", res.VerifyMsg)
+		}
+		if *gets != 1 {
+			t.Errorf("GET = %d — mau 1 (hanya auto-detect halaman 1; halaman 2 tak diambil)", *gets)
+		}
+		if *posts != 1 {
+			t.Errorf("POST = %d — mau 1 (filter dibuat sebelum stop)", *posts)
+		}
+		if res.PagesSaved != 1 {
+			t.Errorf("PagesSaved = %d — mau 1 (unit halaman 1 selesai & tersimpan)", res.PagesSaved)
+		}
+		if store.checklist["rank-1"][2] {
+			t.Error("halaman 2 tidak boleh tercentang")
+		}
+		// Field ekspor UniqueIDs wajib ikut terisi saat early-return stop —
+		// RINGKASAN main mencetaknya (bukti live: "unik 0" padahal 10 tersimpan).
+		if res.UniqueIDs != 10 {
+			t.Errorf("UniqueIDs = %d — mau 10 (1 halaman × 10 jurnal fixture; field ekspor harus diisi sebelum return)",
+				res.UniqueIDs)
+		}
+	})
 }
 
 func TestRunSintaStageParalel(t *testing.T) {
