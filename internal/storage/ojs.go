@@ -222,6 +222,7 @@ type OjsTarget struct {
 	Name       string
 	Resolved   bool      // SOURCE_RESOLVED — canonical resolve sudah terminal
 	HomeURL    string    // garuda_home_url (kandidat tambahan bila belum di journal_urls)
+	OjsURL     string    // journals.ojs_url (TRIM) — A1 approve 3 Des: kandidat "sinta" tambahan di dedupe (penyebab 53 no_candidate: kolom terisi 263/263 tapi tak dipakai)
 	Candidates []OjsCand // journal_urls kind=ojs, urut url (deterministik)
 	AuthorFees string    // isi journals.author_fees ("" = belum pernah) — Q2: deteksi raw-only BELUM ditelusuri depth-2
 }
@@ -229,13 +230,16 @@ type OjsTarget struct {
 // OjsTargets = jurnal scope -rank utk driver stage ojs, urut id. Kandidat =
 // journal_urls (kind=ojs, semua source — aturan §7.1 butir 1) + garuda_home_url
 // (bila belum ada di journal_urls; driver UpsertJournalURL dulu sebelum
-// MarkCanonicalURL). Resume: Resolved=true bila flags memuat SOURCE_RESOLVED.
+// MarkCanonicalURL). OjsURL (A1) = bahan kandidat "sinta" di dedupe — bukan
+// kandidat langsung (dedupe + cap maxCand di driver). Resume: Resolved=true
+// bila flags memuat SOURCE_RESOLVED.
 func (s *Store) OjsTargets(ranks []int) ([]OjsTarget, error) {
 	where, args := rankWhere(ranks)
 	rows, err := s.db.Query(`
 		SELECT j.id, j.name,
 		       CASE WHEN COALESCE(p.flags, '') LIKE '%SOURCE_RESOLVED%' THEN 1 ELSE 0 END,
 		       COALESCE(e.garuda_home_url, ''),
+		       TRIM(COALESCE(j.ojs_url, '')),
 		       COALESCE(j.author_fees, '')
 		FROM journals j
 		LEFT JOIN phase2_progress p ON p.journal_id = j.id
@@ -249,7 +253,7 @@ func (s *Store) OjsTargets(ranks []int) ([]OjsTarget, error) {
 	for rows.Next() {
 		var t OjsTarget
 		var res int
-		if err := rows.Scan(&t.ID, &t.Name, &res, &t.HomeURL, &t.AuthorFees); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &res, &t.HomeURL, &t.OjsURL, &t.AuthorFees); err != nil {
 			return nil, err
 		}
 		t.Resolved = res == 1

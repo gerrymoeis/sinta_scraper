@@ -629,3 +629,85 @@ func TestStagePolicyPartialPersisten(t *testing.T) {
 		t.Errorf("author_fees = %q, want kosong", fees)
 	}
 }
+
+// ==== A1 (approve user 3 Des 2026) — kandidat "sinta" dari journals.ojs_url ====
+//
+// Akar 53 no_candidate run fresh: journals.ojs_url terisi 263/263 tapi tak
+// pernah dipakai sbg kandidat (di produksi E7g yg menulisnya sbg source
+// "sinta"). A1 = dedupeCandidates ikutkan ojs_url — posisi TERAKHIR (urutan
+// kandidat existing tak bergeser → canonical lama stabil), cap maxCand tetap.
+
+// TestDedupeSintaKandidatA1 — unit dedupe: (a) hanya ojs_url → 1 kandidat
+// sinta; (b) ojs_url == home → 1 baris (dedupe); (c) 4 kandidat db + ojs_url
+// → cap maxCand memotong ekor (kandidat existing tak tergeser).
+func TestDedupeSintaKandidatA1(t *testing.T) {
+	t.Run("hanya-ojs-url", func(t *testing.T) {
+		out := dedupeCandidates(&storage.OjsTarget{ID: 1, OjsURL: "https://s.test/"}, 4)
+		if len(out) != 1 || out[0].URL != "https://s.test/" || out[0].Source != "sinta" {
+			t.Fatalf("out = %+v, want 1 kandidat sinta https://s.test/", out)
+		}
+	})
+	t.Run("ojs-url-sama-dengan-home", func(t *testing.T) {
+		out := dedupeCandidates(&storage.OjsTarget{ID: 2,
+			OjsURL: "https://h.test/", HomeURL: "https://h.test/"}, 4)
+		if len(out) != 1 {
+			t.Fatalf("out = %+v, want 1 (dedupe URL sama)", out)
+		}
+	})
+	t.Run("cap-maxcand-potong-ekor", func(t *testing.T) {
+		cands := []storage.OjsCand{
+			{URL: "https://a.test/", Source: "garuda"},
+			{URL: "https://b.test/", Source: "garuda"},
+			{URL: "https://c.test/", Source: "sinta"},
+			{URL: "https://d.test/", Source: "sinta"},
+		}
+		out := dedupeCandidates(&storage.OjsTarget{ID: 3,
+			Candidates: cands, OjsURL: "https://s.test/"}, 4)
+		if len(out) != 4 {
+			t.Fatalf("out = %d kandidat, want 4 (cap maxCand)", len(out))
+		}
+		for _, c := range out {
+			if c.URL == "https://s.test/" {
+				t.Fatalf("ojs_url ikut terpilih walau cap penuh: %+v", out)
+			}
+		}
+	})
+}
+
+// TestStageSintaKandidatA1 — integrasi end-to-end: jurnal HANYA ber-ojs_url
+// (kasus 53 no_candidate run fresh) → kandidat sinta ikut stage → GET →
+// resolve terminal. Membuktikan A1 terintegrasi dgn pipeline (-stages all),
+// bukan tool manual terpisah.
+func TestStageSintaKandidatA1(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "sintacand.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.UpsertJournals([]sinta.Journal{{ID: 1, Name: "Jurnal Test",
+		SintaRank: 1, SourcePage: 1, OJSURL: "https://j1.test/"}}); err != nil {
+		t.Fatalf("UpsertJournals: %v", err)
+	}
+
+	g := &fakeGetter{responses: map[string]fakeResp{
+		"https://j1.test/": {body: homeOJS(true), status: 200, final: "https://j1.test/"},
+	}}
+	rep, err := RunOJSStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("RunOJSStage: %v", err)
+	}
+	if rep.NoCandidate != 0 || rep.Resolved != 1 {
+		t.Errorf("noCandidate=%d resolved=%d (want 0/1 — ojs_url = kandidat sinta)",
+			rep.NoCandidate, rep.Resolved)
+	}
+	if g.gets < 1 {
+		t.Errorf("GET = %d, want >=1 (kandidat sinta di-GET)", g.gets)
+	}
+	flags, err := st.Phase2Flags(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(flags, FlagSourceResolved) {
+		t.Errorf("flags = %q, want SOURCE_RESOLVED", flags)
+	}
+}

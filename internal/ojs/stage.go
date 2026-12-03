@@ -518,11 +518,12 @@ func prevRunAllZero(cands []storage.OjsCand) bool {
 	return true
 }
 
-// dedupeCandidates = journal_urls + garuda_home_url (source "garuda"),
-// dedupe per URL, cap maxCand (deterministik: urutan db + home di belakang).
+// dedupeCandidates = journal_urls + garuda_home_url (source "garuda") +
+// journals.ojs_url (source "sinta" — A1 approve 3 Des 2026), dedupe per URL,
+// cap maxCand (deterministik: urutan db → home → ojs_url di belakang).
 func dedupeCandidates(t *storage.OjsTarget, maxCand int) []storage.OjsCand {
-	seen := make(map[string]bool, len(t.Candidates)+1)
-	out := make([]storage.OjsCand, 0, len(t.Candidates)+1)
+	seen := make(map[string]bool, len(t.Candidates)+2)
+	out := make([]storage.OjsCand, 0, len(t.Candidates)+2)
 	for _, c := range t.Candidates {
 		if c.URL == "" || seen[c.URL] {
 			continue
@@ -531,7 +532,15 @@ func dedupeCandidates(t *storage.OjsTarget, maxCand int) []storage.OjsCand {
 		out = append(out, c)
 	}
 	if t.HomeURL != "" && !seen[t.HomeURL] {
+		seen[t.HomeURL] = true // tandai: URL sama dari ojs_url tak boleh dobel
 		out = append(out, storage.OjsCand{URL: t.HomeURL, Source: "garuda"})
+	}
+	// A1: ojs_url = kandidat TERAKHIR — kandidat existing tak bergeser
+	// (canonical lama stabil); utk jurnal tanpa journal_urls & tanpa home
+	// (53 no_candidate run fresh — ojs_url terisi 263/263) = satu-satunya
+	// kandidat. Cap maxCand tetap memotong ekor bila penuh.
+	if t.OjsURL != "" && !seen[t.OjsURL] {
+		out = append(out, storage.OjsCand{URL: t.OjsURL, Source: "sinta"})
 	}
 	if maxCand > 0 && len(out) > maxCand {
 		out = out[:maxCand]
