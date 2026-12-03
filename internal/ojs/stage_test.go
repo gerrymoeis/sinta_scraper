@@ -19,6 +19,7 @@ import (
 type fakeGetter struct {
 	responses map[string]fakeResp
 	gets      int
+	hits      map[string]int // jumlah GET per URL (assert A3: 0 GET API saat skip)
 }
 
 type fakeResp struct {
@@ -30,6 +31,10 @@ type fakeResp struct {
 
 func (f *fakeGetter) GetPlain(rawURL, referer string) ([]byte, int, string, error) {
 	f.gets++
+	if f.hits == nil {
+		f.hits = map[string]int{}
+	}
+	f.hits[rawURL]++
 	r, ok := f.responses[rawURL]
 	if !ok {
 		return nil, 404, rawURL, nil // URL tak dikenal = 404 jujur

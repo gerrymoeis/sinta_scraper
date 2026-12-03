@@ -396,9 +396,9 @@ func main() {
 			}
 		}
 		if ojsRes != nil {
-			log.Printf("[RINGKASAN] ojs      : target=%d skip=%d resolved=%d no_candidate=%d no_canonical=%d unreachable=%d fees=%d no_fee_page=%d policy_get=%d policy_err=%d",
+			log.Printf("[RINGKASAN] ojs      : target=%d skip=%d resolved=%d no_candidate=%d no_canonical=%d unreachable=%d fees=%d no_fee_page=%d policy_get=%d policy_err=%d repair_issn=%d fixture_cand=%d",
 				ojsRes.Target, ojsRes.Skip, ojsRes.Resolved, ojsRes.NoCandidate, ojsRes.NoCanonical, ojsRes.Unreachable,
-				ojsRes.FeesFound, ojsRes.NoFeePage, ojsRes.PolicyGET, ojsRes.PolicyErr)
+				ojsRes.FeesFound, ojsRes.NoFeePage, ojsRes.PolicyGET, ojsRes.PolicyErr, ojsRes.Repaired, ojsRes.FixtureCand)
 			log.Printf("[RINGKASAN] ojs      : verifikasi %s", ojsRes.VerifyMsg)
 		}
 	} else if stagesInclude(*stages, "ojs") {

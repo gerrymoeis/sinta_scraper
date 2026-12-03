@@ -223,6 +223,8 @@ type OjsTarget struct {
 	Resolved   bool      // SOURCE_RESOLVED — canonical resolve sudah terminal
 	HomeURL    string    // garuda_home_url (kandidat tambahan bila belum di journal_urls)
 	OjsURL     string    // journals.ojs_url (TRIM) — A1 approve 3 Des: kandidat "sinta" tambahan di dedupe (penyebab 53 no_candidate: kolom terisi 263/263 tapi tak dipakai)
+	EISSN      string    // journals.electronic_issn (TRIM) — A3 approve 3 Des: bahan repair lazy ISSN (eissn→pissn NormISSN)
+	PISSN      string    // journals.print_issn (TRIM) — fallback repair A3
 	Candidates []OjsCand // journal_urls kind=ojs, urut url (deterministik)
 	AuthorFees string    // isi journals.author_fees ("" = belum pernah) — Q2: deteksi raw-only BELUM ditelusuri depth-2
 }
@@ -240,6 +242,8 @@ func (s *Store) OjsTargets(ranks []int) ([]OjsTarget, error) {
 		       CASE WHEN COALESCE(p.flags, '') LIKE '%SOURCE_RESOLVED%' THEN 1 ELSE 0 END,
 		       COALESCE(e.garuda_home_url, ''),
 		       TRIM(COALESCE(j.ojs_url, '')),
+		       TRIM(COALESCE(j.electronic_issn, '')),
+		       TRIM(COALESCE(j.print_issn, '')),
 		       COALESCE(j.author_fees, '')
 		FROM journals j
 		LEFT JOIN phase2_progress p ON p.journal_id = j.id
@@ -253,7 +257,7 @@ func (s *Store) OjsTargets(ranks []int) ([]OjsTarget, error) {
 	for rows.Next() {
 		var t OjsTarget
 		var res int
-		if err := rows.Scan(&t.ID, &t.Name, &res, &t.HomeURL, &t.OjsURL, &t.AuthorFees); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &res, &t.HomeURL, &t.OjsURL, &t.EISSN, &t.PISSN, &t.AuthorFees); err != nil {
 			return nil, err
 		}
 		t.Resolved = res == 1

@@ -60,6 +60,7 @@ type StageConfig struct {
 	MaxCand    int           // kandidat/jurnal (≤0 → DefaultMaxCand)
 	MaxPolicy  int           // link policy/jurnal (≤0 → DefaultMaxPolicy)
 	RetryDelay time.Duration // jeda antar retry transien (0 = tanpa jeda — test)
+	FixtureDir string        // A3b: fixture view-*.html utk kandidat home ("" → DefaultFixtureDir)
 	Logf       func(format string, args ...any)
 }
 
@@ -77,6 +78,8 @@ type StageReport struct {
 	PolicyGET     int // GET halaman policy
 	PolicyErr     int // jurnal dgn policy GET network-gagal (BELUM terminal — rerun)
 	PolicyPartial int // terminal POLICY_PARTIAL persisten (Opsi 2 — fees mungkin terlewat)
+	Repaired      int // A3: kandidat repair lazy ISSN (OpenAlex/DOAJ) ditambah & di-GET
+	FixtureCand   int // A3b: kandidat home dari fixture view ditambah (offline)
 
 	Verified  bool
 	VerifyMsg string
@@ -128,6 +131,11 @@ func RunOJSStage(store *storage.Store, cfg StageConfig) (*StageReport, error) {
 	}
 	logf("[ojs] target = %d baris (refresh=%v maxCand=%d maxPolicy=%d)",
 		len(targets), cfg.Refresh, maxCand, maxPolicy)
+
+	// A3b (approve 3 Des 2026): kandidat "Home Page" dari fixture view-*.html
+	// (OFFLINE 0 GET — pola e7gHomeMap) utk jurnal BELUM resolved; kandidat
+	// baru di-Upsert + diappend ke targets supaya di-GET di loop berjalan.
+	rep.FixtureCand = fixtureHomeCandidates(store, cfg, targets, logf)
 
 	for i := range targets {
 		if stopflag.Stopped() {
@@ -229,22 +237,51 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 				t.ID, t.Name, len(cands), out.Flags)
 			return nil
 		}
-		if allNetwork {
-			rep.Err++ // transien (belum cukup bukti persistensi) → rerun wajib
-		} else {
-			rep.NoCanonical++ // minimal 1 respons final (403/404/5xx)
+		// A3 (approve 3 Des 2026): repair lazy ISSN — HANYA bila canonical
+		// gagal dgn RESPONS FINAL (bukan transien murni — spec plan §5):
+		// GET OpenAlex sources/issn:{hyphen} → homepage_url; bila kosong
+		// GET DOAJ api/search/journals/{key} → ref.journal → kandidat baru
+		// (source openalex/doaj) → GET → resolve ulang. Gagal repair →
+		// hitungan & flag di bawah berlaku utuh.
+		if !allNetwork {
+			if newURL, src := cobaRepairISSN(cfg, t, cands); newURL != "" {
+				body, st, final, _ := getRetry(cfg, newURL, "")
+				if _, err := store.UpsertJournalURL(t.ID, newURL, "ojs", src,
+					statusPtr(st), final, nowRFC3339()); err != nil {
+					return fmt.Errorf("ojs: upsert repair j%d: %w", t.ID, err)
+				}
+				gcands = append(gcands, Candidate{
+					URL: newURL, Source: src, Status: st,
+					FinalURL: final, BodyLen: len(body),
+				})
+				bodies[newURL], finals[newURL], statuses[newURL] = body, final, st
+				rep.Repaired++
+				logf("[ojs] A3 repair j%d %q: kandidat baru source=%s url=%q st=%d",
+					t.ID, t.Name, src, newURL, st)
+				out = Resolve(gcands)
+			}
 		}
-		flags := out.Flags
-		// remove SOURCE_RESOLVED (Q2 fix — bukti j681: jurnal terminal LAMA
-		// (raw-only) diproses ulang Q2, canonical kini gagal → flag lama
-		// bertahan add-only = drift verify db=93 vs report=92. "TANPA
-		// terminal" = flag terminal ikut dihapus; run depan mencoba lagi).
-		if err := store.SetPhase2(t.ID, "", flags, []string{FlagSourceResolved}, ""); err != nil {
-			return fmt.Errorf("ojs: flag j%d: %w", t.ID, err)
+		// Canonical MASIH kosong setelah (potensi) repair A3 → hitung jujur.
+		// (Nested di sini supaya allNetwork terlihat & jurnal yg diselamatkan
+		// repair TAK dihitung NoCanonical/Err — stageVerify tetap konsisten.)
+		if out.CanonicalURL == "" {
+			if allNetwork {
+				rep.Err++ // transien (belum cukup bukti persistensi) → rerun wajib
+			} else {
+				rep.NoCanonical++ // minimal 1 respons final (403/404/5xx)
+			}
+			flags := out.Flags
+			// remove SOURCE_RESOLVED (Q2 fix — bukti j681: jurnal terminal LAMA
+			// (raw-only) diproses ulang Q2, canonical kini gagal → flag lama
+			// bertahan add-only = drift verify db=93 vs report=92. "TANPA
+			// terminal" = flag terminal ikut dihapus; run depan mencoba lagi).
+			if err := store.SetPhase2(t.ID, "", flags, []string{FlagSourceResolved}, ""); err != nil {
+				return fmt.Errorf("ojs: flag j%d: %w", t.ID, err)
+			}
+			logf("[ojs] j%d %q: canonical GAGAL (%d kandidat; flags=%v network_murni=%v) — tanpa terminal, rerun mencoba lagi",
+				t.ID, t.Name, len(cands), flags, allNetwork)
+			return nil
 		}
-		logf("[ojs] j%d %q: canonical GAGAL (%d kandidat; flags=%v network_murni=%v) — tanpa terminal, rerun mencoba lagi",
-			t.ID, t.Name, len(cands), flags, allNetwork)
-		return nil
 	}
 
 	// ---- canonical ketemu: mark + detect + policy + fees ----------------
