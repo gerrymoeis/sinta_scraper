@@ -3,8 +3,8 @@ package main
 // ==== autodetect.go — Tahap 2c: auto-detect opsi a (C resume adaptif) ====
 //
 // Keputusan path db saat -db KOSONG (approve user 3 Des 2026):
-// kandidat TERBARU utk rank ini (regex ketat pola auto-name B1 — lihat
-// latestRunDB) dibaca run_state-nya (0 GET, mode=ro):
+// kandidat TERBARU utk rank ini (latestRunDB: mtime — nama -db eksplisit
+// bertanggal ikut kandidat) dibaca run_state-nya (0 GET, mode=ro):
 //
 //   - done             → run BARU unik (run lama tuntas; ingin lanjut db
 //     lama = -db eksplisit)

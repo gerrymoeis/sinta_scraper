@@ -7,9 +7,10 @@ package main
 // file log tidak dibuat, metrics tidak ditulis, run_id tidak dipakai).
 //
 // Sumber angka = storage.StatusReport (query yang sudah teruji + run_state).
-// Kandidat auto-detect = latestRunDB: regex ketat pola auto-name B1
-// (sinta-r<rankKey>-<ts>.db) — .bak & nama bebas tertolak. Keputusan
-// resume-vs-run-baru (2c) membaca run_state dari kandidat yang sama.
+// Kandidat auto-detect = latestRunDB: `sinta-r<rankKey>-<ts…>.db` terbaru
+// per mtime — nama -db eksplisit bertanggal ikut kandidat; .bak & nama
+// bebas tanpa tanggal tertolak. Keputusan resume-vs-run-baru (2c) membaca
+// run_state dari kandidat yang sama.
 
 import (
 	"fmt"
@@ -18,29 +19,41 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"sinta-scraper/internal/sinta"
 	"sinta-scraper/internal/storage"
 )
 
-// latestRunDB = kandidat auto-detect: file <dir>/sinta-r<rankKey>-<ts>.db
-// TERBARU utk rank ini (ts format = urut leksikografis). Regex KETAT pola
-// auto-name B1 → backup (*.preX.bak.db, *.db.bak) dan nama bebas
-// (sinta-r1-source.db) tertolak. ok=false bila tak ada kandidat/dir hilang.
+// latestRunDB = kandidat auto-detect: file <dir>/sinta-r<rankKey>-<ts>…
+// TERBARU utk rank ini — urut MTIME (bukan nama: nama -db eksplisit seperti
+// sinta-r1-20261203-freshA3.db di luar pola auto-name B1 tapi sah & terbaru).
+// Kelayakan: wajib `sinta-r<rank>-` + token tanggal 8 digit + berakhiran .db
+// → backup (*.bak, *.preX.bak.db) & nama bebas tanpa tanggal
+// (sinta-r1-source.db) tetap tertolak. ok=false bila tak ada kandidat/dir
+// hilang.
 func latestRunDB(dir, rank string) (string, bool) {
 	rankKey := strings.NewReplacer(",", "-", " ", "").Replace(rank)
-	re := regexp.MustCompile(`^sinta-r` + regexp.QuoteMeta(rankKey) + `-\d{8}_\d{6}\.db$`)
+	re := regexp.MustCompile(`^sinta-r` + regexp.QuoteMeta(rankKey) + `-\d{8}.*\.db$`)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return "", false // data/ belum ada = memang belum ada run
 	}
 	best := ""
+	var bestMod time.Time
 	for _, e := range entries {
-		if e.IsDir() || !re.MatchString(e.Name()) {
+		name := e.Name()
+		if e.IsDir() || !re.MatchString(name) || strings.Contains(name, ".bak") {
 			continue
 		}
-		if best == "" || e.Name() > best {
-			best = e.Name()
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		mod := info.ModTime()
+		// mtime terbaru menang; seri → nama (deterministik).
+		if best == "" || mod.After(bestMod) || (mod.Equal(bestMod) && name > best) {
+			best, bestMod = name, mod
 		}
 	}
 	if best == "" {

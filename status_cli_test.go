@@ -2,10 +2,10 @@ package main
 
 // ==== status_cli_test.go — Tahap 2b: flag -status (0 GET, tanpa artefak) ====
 //
-// 3 kasus: (1) latestRunDB — regex ketat (backup/rank-lain tertolak, terbaru
-// menang) · (2) formatStatus — isi laporan + 3 varian saran resume ·
-// (3) runStatus — handler e2e: explicit db → 0, tanpa kandidat → 0 + pesan,
-// db hilang → 1.
+// 3 kasus: (1) latestRunDB — mtime terbaru menang (nama -db eksplisit
+// bertanggal ikut; backup/rank-lain/tanpa-tanggal tertolak) · (2) formatStatus
+// — isi laporan + 3 varian saran resume · (3) runStatus — handler e2e:
+// explicit db → 0, tanpa kandidat → 0 + pesan, db hilang → 1.
 
 import (
 	"bytes"
@@ -13,12 +13,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"sinta-scraper/internal/storage"
 )
 
-// TestLatestRunDB — kandidat auto-detect utk -status: file
-// sinta-r<rankKey>-<ts>.db TERBARU; .bak / rank lain / nama bebas tertolak.
+// TestLatestRunDB — kandidat auto-detect utk -status/resume: file
+// sinta-r<rankKey>-<ts>… TERBARU (mtime menang) — termasuk nama -db
+// eksplisit bertanggal (freshA3) hasil run yang terputus. .bak / rank lain /
+// nama bebas tanpa tanggal (source.db) tertolak.
 func TestLatestRunDB(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{
@@ -29,15 +32,25 @@ func TestLatestRunDB(t *testing.T) {
 		"sinta-r2-20261204_090000.db",           // rank lain — tertolak utk rank 1
 		"sinta-r1-source.db",                    // nama bebas tanpa ts — tertolak
 		"random.db",
+		"sinta-r1-20261203-freshA3.db", // nama -db eksplisit (run terputus) — kandidat
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0644); err != nil {
 			t.Fatalf("siapkan fixture %s: %v", name, err)
 		}
 	}
+	// mtime dieksplisitkan: freshA3 = terbaru (regresi cacat lama — nama di
+	// luar pola auto-name tak pernah menang), 070703 = lebih tua.
+	mtime := func(name string, ts time.Time) {
+		if err := os.Chtimes(filepath.Join(dir, name), ts, ts); err != nil {
+			t.Fatalf("Chtimes %s: %v", name, err)
+		}
+	}
+	mtime("sinta-r1-20261203_070703.db", time.Date(2026, 12, 3, 7, 7, 3, 0, time.UTC))
+	mtime("sinta-r1-20261203-freshA3.db", time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC))
 
 	got, ok := latestRunDB(dir, "1")
-	if !ok || filepath.Base(got) != "sinta-r1-20261203_070703.db" {
-		t.Errorf("latestRunDB(rank 1) = %q,%v — mau kandidat terbaru 20261203_070703", got, ok)
+	if !ok || filepath.Base(got) != "sinta-r1-20261203-freshA3.db" {
+		t.Errorf("latestRunDB(rank 1) = %q,%v — mau kandidat terbaru freshA3 (mtime)", got, ok)
 	}
 	got2, ok2 := latestRunDB(dir, "2")
 	if !ok2 || filepath.Base(got2) != "sinta-r2-20261204_090000.db" {
