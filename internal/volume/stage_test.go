@@ -2,10 +2,12 @@ package volume
 
 import (
 	"path/filepath"
+	"reflect"
 	"sinta-scraper/internal/sinta"
 	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -16,12 +18,15 @@ import (
 // non-OJS (Crossref derive) Â· archive WAF 403 (parsial jujur) Â· resume skip.
 
 // fakeGetter = PlainGetter tiruan pola ojs.stage_test (map URL â†’ resp);
-// seq = urutan respons utk URL (429 lalu 200 — uji retry transien).
+// seq = urutan respons utk URL (429 lalu 200 — uji retry transien);
+// hits = pola GET per URL (diisi bila map disiapkan — uji equivalensi
+// serial-vs-paralel Tahap 2; non-thread-safe → pakai syncGetter).
 type fakeGetter struct {
 	responses map[string]fakeResp
 	seq       map[string][]fakeResp
 	seqIdx    map[string]int
 	gets      int
+	hits      map[string]int
 }
 
 type fakeResp struct {
@@ -33,6 +38,9 @@ type fakeResp struct {
 
 func (f *fakeGetter) GetPlain(rawURL, referer string) ([]byte, int, string, error) {
 	f.gets++
+	if f.hits != nil {
+		f.hits[rawURL]++
+	}
 	if f.seq != nil {
 		if arr, ok := f.seq[rawURL]; ok {
 			if f.seqIdx == nil {
@@ -53,6 +61,20 @@ func (f *fakeGetter) GetPlain(rawURL, referer string) ([]byte, int, string, erro
 		return nil, 404, rawURL, nil
 	}
 	return r.body, r.status, r.final, r.err
+}
+
+// syncGetter = fakeGetter + mutex: gets/hits/seqIdx non-thread-safe → wajib
+// dibungkus saat mock dipakai pool paralel (Tahap 2) — hitungan GET tetap
+// utuh, urutan kebebasan worker tak mengubahnya (pola Tahap 1 corpus).
+type syncGetter struct {
+	mu sync.Mutex
+	g  *fakeGetter
+}
+
+func (s *syncGetter) GetPlain(rawURL, referer string) ([]byte, int, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.g.GetPlain(rawURL, referer)
 }
 
 // seedVolume = jurnal + profil sumber (platform+canonical — input VolumeTargets).
@@ -199,6 +221,147 @@ func TestStageVolumeStopGraceful(t *testing.T) {
 			t.Errorf("GET = %d — mau 0", f.gets)
 		}
 	})
+
+	t.Run("paralel sebelum mulai", func(t *testing.T) {
+		stopflag.Reset()
+		defer stopflag.Reset()
+		stopflag.Request()
+		st, err := storage.Open(filepath.Join(t.TempDir(), "stop3.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer st.Close()
+		seedVolume(t, st, 1, "open-journal-systems", "https://j1.test", "")
+
+		f := &fakeGetter{responses: map[string]fakeResp{}}
+		rep, err := RunVolumeStage(st, StageConfig{Client: f, RetryDelay: 0, Workers: 4})
+		if err != nil {
+			t.Fatalf("RunVolumeStage: %v", err)
+		}
+		if rep.Verified {
+			t.Error("Verified = true saat stop")
+		}
+		if !strings.HasPrefix(rep.VerifyMsg, "STOPPED") {
+			t.Errorf("VerifyMsg = %q — mau diawali STOPPED", rep.VerifyMsg)
+		}
+		if rep.Processed != 0 {
+			t.Errorf("Processed = %d — unit ke-0 tak boleh diproses", rep.Processed)
+		}
+		if f.gets != 0 {
+			t.Errorf("GET = %d — mau 0 (dispatcher berhenti sebelum antre)", f.gets)
+		}
+	})
+}
+
+// ── Fixtures test paralel (Tahap 2): 4 jurnal campur ──
+
+// seedVolumeParalel = 4 jurnal campur utk equivalensi serial-vs-paralel:
+// j1 OJS happy (archive 2 hal + crossref + TOC 3) · j2 non-OJS crossref ·
+// j3 OJS tanpa kanonik (NoCanonical — 0 GET) · j4 non-OJS tanpa ISSN (NoISSN).
+func seedVolumeParalel(t *testing.T) *storage.Store {
+	t.Helper()
+	st, err := storage.Open(filepath.Join(t.TempDir(), "par.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	seedVolume(t, st, 1, "ojs", "https://j1.test/index.php/j1", "1234-5678")
+	seedVolume(t, st, 2, "custom", "https://j2.test/", "8765-4321")
+	seedVolume(t, st, 3, "ojs", "", "")
+	seedVolume(t, st, 4, "custom", "https://j4.test/", "")
+	return st
+}
+
+// volumeParMock = respons mock utk seedVolumeParalel (8 URL GET).
+func volumeParMock() map[string]fakeResp {
+	base := "https://j1.test/index.php/j1"
+	return map[string]fakeResp{
+		base: {body: homeDgnArchive(base), status: 200, final: base},
+		base + "/issue/archive": {
+			body: archivePage(base, [][2]string{
+				{base + "/issue/view/2", "Vol. 12 No. 1 (Maret 2025)"},
+				{base + "/issue/view/1", "Vol. 11 No. 2 (September 2024)"},
+			}, "6"),
+			status: 200, final: base + "/issue/archive",
+		},
+		base + "/issue/archive?offset=6": {
+			body:   archivePage(base, [][2]string{{base + "/issue/view/0", "Vol. 11 No. 1 (Maret 2024)"}}, ""),
+			status: 200, final: base + "/issue/archive?offset=6",
+		},
+		crossrefURL("12345678"): {
+			body: crossrefBody(
+				crItem(12, 1, 2025, 3), crItem(12, 1, 2025, 3), crItem(12, 1, 2025, 4),
+				crItem(11, 2, 2024, 9), crItem(11, 2, 2024, 9),
+				crItem(11, 1, 2024, 3), crItem(11, 1, 2024, 3),
+			),
+			status: 200, final: crossrefURL("12345678"),
+		},
+		base + "/issue/view/2": {body: tocPage(3), status: 200, final: base + "/issue/view/2"},
+		base + "/issue/view/1": {body: tocPage(2), status: 200, final: base + "/issue/view/1"},
+		base + "/issue/view/0": {body: tocPage(2), status: 200, final: base + "/issue/view/0"},
+		crossrefURL("87654321"): {
+			body: crossrefBody(
+				crItem(5, 2, 2025, 6), crItem(5, 2, 2025, 6),
+				crItem(5, 1, 2024, 6),
+			),
+			status: 200, final: crossrefURL("87654321"),
+		},
+	}
+}
+
+// TestStageVolumeParalel — Tahap 2: pool worker menghasilkan report · pola
+// GET · dan tulis DB IDENTIK dgn serial (skala #1 validitas). Bukti paralelisme
+// tak mengubah hasil; jalankan dgn `go test -race` utk membuktikan aman-konkuren.
+func TestStageVolumeParalel(t *testing.T) {
+	stSerial := seedVolumeParalel(t)
+	stPar := seedVolumeParalel(t)
+	gS := &fakeGetter{responses: volumeParMock(), hits: map[string]int{}}
+	gP := &fakeGetter{responses: volumeParMock(), hits: map[string]int{}}
+
+	repS, err := RunVolumeStage(stSerial, StageConfig{Client: gS, RetryDelay: 0}) // Workers=0 → serial
+	if err != nil {
+		t.Fatalf("serial: %v", err)
+	}
+	repP, err := RunVolumeStage(stPar, StageConfig{Client: &syncGetter{g: gP}, RetryDelay: 0, Workers: 4})
+	if err != nil {
+		t.Fatalf("paralel: %v", err)
+	}
+	if !reflect.DeepEqual(repS, repP) {
+		t.Errorf("report paralel ≠ serial:\n serial  =%+v\n paralel =%+v", *repS, *repP)
+	}
+	// Nilai absolut serial (paralel = serial via DeepEqual di atas):
+	// 4 jurnal → 2 processed (j1 ojs + j2 crossref), 1 nocanon, 1 noissn,
+	// drift 0 (Σ kategori = target),8 GET (1 home + 2 archive + 2 crossref + 3 TOC).
+	if repS.Target != 4 || repS.Skip != 0 || repS.NoCanonical != 1 || repS.NoISSN != 1 ||
+		repS.Processed != 2 || repS.Partial != 0 || repS.Err != 0 ||
+		repS.ArchiveGET != 2 || repS.CrossrefGET != 2 || repS.TOCGET != 3 || !repS.Verified {
+		t.Errorf("serial report = %+v — mau target=4 nocanon=1 noissn=1 processed=2 archiveGET=2 crossrefGET=2 tocGET=3 verified=true",
+			*repS)
+	}
+	if !reflect.DeepEqual(gS.hits, gP.hits) {
+		t.Errorf("pola GET paralel ≠ serial:\n serial  =%v\n paralel =%v", gS.hits, gP.hits)
+	}
+	if gS.gets != 8 || gP.gets != 8 {
+		t.Errorf("GET serial/paralel = %d/%d — mau 8/8", gS.gets, gP.gets)
+	}
+	// Tulis DB identik: j1/j2 baris sama; j3/j4 TANPA baris (0 GET, jujur).
+	for _, id := range []int64{1, 2, 3, 4} {
+		vS, okS, errS := stSerial.VolumeStats(id)
+		vP, okP, errP := stPar.VolumeStats(id)
+		if errS != nil || errP != nil || okS != okP {
+			t.Errorf("j%d VolumeStats err serial/paralel = %v/%v ok = %v/%v", id, errS, errP, okS, okP)
+			continue
+		}
+		if id == 3 || id == 4 {
+			if okS {
+				t.Errorf("j%d — mau TANPA baris (canonical/ISSN kosong)", id)
+			}
+			continue
+		}
+		if !okS || !reflect.DeepEqual(vS, vP) {
+			t.Errorf("j%d baris serial ≠ paralel:\n serial  =%+v\n paralel =%+v", id, vS, vP)
+		}
+	}
 }
 
 // TestStageVolumeHappyOJS — archive 2 halaman (offset) + Crossref H17 +

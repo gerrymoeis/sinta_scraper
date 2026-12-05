@@ -431,6 +431,7 @@ func main() {
 			RetryDelay:     2 * time.Second,
 			CrossrefMailto: "gerry.23164@mhs.unesa.ac.id",
 			Logf:           log.Printf,
+			Workers:        *workers, // Tahap 2: pool per jurnal (sama dgn -workers sinta/corpus)
 		})
 		log.Printf("stage volume durasi: %.1fs", time.Since(volStart).Seconds())
 		switch {
