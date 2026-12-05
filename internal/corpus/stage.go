@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"sinta-scraper/internal/stopflag"
@@ -61,6 +63,7 @@ type StageConfig struct {
 	Client         PlainGetter
 	Solver         SolverGetter  // C3b-C: fallback 403/468 → tls-client + BrowserSolve — HANYA bila SolverMode
 	SolverMode     bool          // aktifkan jalur solver di getRetry (E7g: jalur normal TETAP GetPlain murni)
+	Workers        int           // Tahap 1 (5 Des 2026): pool worker PER JURNAL (≤0 → 1 = serial; flag -workers)
 	RetryDelay     time.Duration // jeda antar retry transien (0 = test)
 	CrossrefMailto string
 	Logf           func(format string, args ...any)
@@ -95,8 +98,50 @@ type StageReport struct {
 	VerifyMsg string
 }
 
+// merge = akumulasi counter dari report worker lokal ke rep koordinator.
+// HANYA dipanggil dari goroutine koordinator (RunCorpusStage) — tanpa lock.
+// Field non-counter sengaja TIDAK disentuh: Target sudah di-set di awal;
+// Verified/VerifyMsg diisi stageVerify/STOPPED di akhir. Setiap jurnal
+// terminal di tepat SATU kategori → invariant drift stageVerify (Σ = Target)
+// tetap valid baik serial maupun paralel.
+func (r *StageReport) merge(o *StageReport) {
+	r.Skip += o.Skip
+	r.NoCanonical += o.NoCanonical
+	r.OAIMatik += o.OAIMatik
+	r.OAIEmpty += o.OAIEmpty
+	r.NoISSN += o.NoISSN
+	r.NoArticles += o.NoArticles
+	r.Processed += o.Processed
+	r.Partial += o.Partial
+	r.Err += o.Err
+	r.OAIGet += o.OAIGet
+	r.CrossrefGET += o.CrossrefGET
+	r.DoajGET += o.DoajGET
+	r.APIFallback += o.APIFallback
+	r.LandingGET += o.LandingGET
+	r.LandingOK += o.LandingOK
+	r.SolverOK += o.SolverOK
+	r.ArticlesWritten += o.ArticlesWritten
+	r.EmbargoFound += o.EmbargoFound
+	r.FlagVolMiss += o.FlagVolMiss
+	r.FlagVolFall += o.FlagVolFall
+}
+
 // RunCorpusStage = orkestrator pass 1. Error hanya kegagalan fatal
 // (db/target kosong); kegagalan per-jurnal masuk report.
+//
+// Tahap 1 paralelisme (5 Des 2026 — approve user; pola pool sinta):
+// N worker PER JURNAL → jurnal lambat (rantai OAI 120 halaman · retry ·
+// solver) tak lagi menahan jurnal 200-OK di belakangnya. Jaminan identik
+// dgn versi serial:
+//   - laju request TETAP dijaga limiter global per client (paralelisme
+//     hanya menutupi latensi — mengutip pipeline.go sinta);
+//   - tulis DB single-writer (storage.Open SetMaxOpenConns(1) + WAL);
+//   - koordinator (goroutine ini) satu-satunya penulis rep: worker pakai
+//     StageReport lokal → merge (aman -race, tanpa lock di counter);
+//   - checkpoint per jurnal idempoten → resume tetap mengulang yang belum;
+//   - stop graceful: dispatcher berhenti mengantre sebelum unit baru,
+//     unit in-flight tuntas, sisanya diambil resume.
 func RunCorpusStage(store *storage.Store, cfg StageConfig) (*StageReport, error) {
 	logf := cfg.Logf
 	if logf == nil {
@@ -113,6 +158,10 @@ func RunCorpusStage(store *storage.Store, cfg StageConfig) (*StageReport, error)
 	if now.IsZero() {
 		now = time.Now()
 	}
+	workers := cfg.Workers
+	if workers < 1 {
+		workers = 1
+	}
 
 	rep := &StageReport{}
 	targets, err := store.CorpusTargets(cfg.Ranks)
@@ -128,29 +177,102 @@ func RunCorpusStage(store *storage.Store, cfg StageConfig) (*StageReport, error)
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("target kosong — tidak ada baris journals utk scope -rank/-journal ini")
 	}
-	logf("[corpus] target = %d baris (refresh=%v volN=%d scopeJurnal=%d)", len(targets), cfg.Refresh, volN, len(cfg.JournalIDs))
 
+	// Resume skip dihitung koordinator SEBELUM antre (fakta, bukan aksi):
+	// deterministik — sama serial/paralel maupun stop/normal — dan tidak
+	// memakai worker (unit complete = 0 GET, tetap tercatat di Skip).
+	pending := make([]int, 0, len(targets))
 	for i := range targets {
-		if stopflag.Stopped() {
-			// Stop graceful (Tahap 2e): unit berjalan (jurnal ke-i) sudah
-			// tuntas — berhenti sebelum unit berikutnya; verify diganti
-			// STOPPED (stageVerify dilewati — hitungan sengaja tak dinilai).
-			rep.Verified = false
-			rep.VerifyMsg = fmt.Sprintf("STOPPED — permintaan user setelah %d/%d jurnal; sisanya belum diproses (resume mengulang yang belum)",
-				i, rep.Target)
-			logf("[corpus] %s", rep.VerifyMsg)
-			return rep, nil
-		}
-		t := &targets[i]
-		if !cfg.Refresh && t.Complete {
+		if !cfg.Refresh && targets[i].Complete {
 			rep.Skip++
 			continue
 		}
-		if err := processCorpusJournal(store, cfg, rep, t, volN, now, logf); err != nil {
-			return nil, err // fatal db — bukan kegagalan per-jurnal
-		}
+		pending = append(pending, i)
 	}
+	// Log "target =" di-fire SEBELUM pool hidup: test stop "di tengah"
+	// memicu stopflag dari dalam Logf ini → dispatcher berhenti di cek
+	// pertamanya (0 GET) — perilaku identik loop serial lama.
+	logf("[corpus] target = %d baris (refresh=%v volN=%d scopeJurnal=%d workers=%d)",
+		len(targets), cfg.Refresh, volN, len(cfg.JournalIDs), workers)
 
+	// ── Pool: dispatcher → N worker → merge di koordinator ──
+	type jresult struct {
+		local StageReport // counter terminal jurnal ini (0 bila fatal sebelum tulis)
+		err   error       // fatal db — bukan kegagalan per-jurnal
+	}
+	var (
+		wg      sync.WaitGroup
+		fatal   atomic.Bool // kegagalan fatal db → dispatcher & worker berhenti
+		stopHit atomic.Bool // dispatcher berhenti krn stop SEBELUM semua unit antre
+	)
+	jobs := make(chan int)                 // dispatcher → worker (backpressure alami)
+	results := make(chan jresult, workers) // worker → koordinator (buffer = workers)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if fatal.Load() {
+					continue // db sudah rusak — jangan mulai unit baru
+				}
+				var local StageReport
+				if err := processCorpusJournal(store, cfg, &local, &targets[i], volN, now, logf); err != nil {
+					fatal.Store(true)
+					results <- jresult{err: err}
+					continue
+				}
+				results <- jresult{local: local}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+	go func() { // dispatcher
+		defer close(jobs)
+		for _, i := range pending {
+			if stopflag.Stopped() {
+				// Stop graceful (Tahap 2e pola sinta): berhenti mengantre
+				// unit baru — worker menghabiskan yang sudah diambil lalu
+				// keluar; sisa diambil resume (checkpoint idempoten).
+				stopHit.Store(true)
+				return
+			}
+			if fatal.Load() {
+				return
+			}
+			jobs <- i
+		}
+	}()
+
+	done := 0 // jurnal tuntas diterima koordinator (termasuk in-flight saat stop)
+	var fatalErr error
+	for r := range results {
+		if r.err != nil {
+			if fatalErr == nil {
+				fatalErr = r.err
+			}
+			continue
+		}
+		rep.merge(&r.local)
+		done++
+	}
+	if fatalErr != nil {
+		return nil, fatalErr // fatal db — pola serial: report dibuang
+	}
+	if stopHit.Load() {
+		// Stop graceful: unit in-flight sudah tuntas (done mencakupnya);
+		// verify diganti STOPPED (stageVerify dilewati — hitungan sengaja
+		// tak dinilai). Skip ikut dihitung karena unit complete memang
+		// sudah selesai (dari run sebelumnya) — bukan unit yang tertahan.
+		rep.Verified = false
+		rep.VerifyMsg = fmt.Sprintf("STOPPED — permintaan user setelah %d/%d jurnal; sisanya belum diproses (resume mengulang yang belum)",
+			rep.Skip+done, rep.Target)
+		logf("[corpus] %s", rep.VerifyMsg)
+		return rep, nil
+	}
 	stageVerify(rep, logf)
 	return rep, nil
 }

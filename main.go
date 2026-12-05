@@ -481,7 +481,8 @@ func main() {
 			MaxPages:       *oaiMaxPages,
 			JournalIDs:     jids,
 			Client:         cg,
-			Solver:         cg, // C3b-C: 403/468 → Get (tls-client + BrowserSolve) — HANYA bila SolverMode (fallback terakhir)
+			Solver:         cg,       // C3b-C: 403/468 → Get (tls-client + BrowserSolve) — HANYA bila SolverMode (fallback terakhir)
+			Workers:        *workers, // Tahap 1: pool per jurnal (sama dgn -workers sinta)
 			RetryDelay:     2 * time.Second,
 			CrossrefMailto: "gerry.23164@mhs.unesa.ac.id",
 			Logf:           log.Printf,

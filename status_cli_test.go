@@ -38,13 +38,17 @@ func TestLatestRunDB(t *testing.T) {
 			t.Fatalf("siapkan fixture %s: %v", name, err)
 		}
 	}
-	// mtime dieksplisitkan: freshA3 = terbaru (regresi cacat lama — nama di
-	// luar pola auto-name tak pernah menang), 070703 = lebih tua.
+	// mtime dieksplisitkan SEMUA kandidat rank 1 (jangan andalkan "now":
+	// fixture yg mtime-nya waktu penulisan bikin test time-bomb — begitu
+	// wall-clock lewat tanggal freshA3, dia menang). freshA3 = terbaru
+	// (regresi cacat lama — nama di luar pola auto-name tak pernah menang),
+	// 070703 = lebih tua, 20261202 = paling tua.
 	mtime := func(name string, ts time.Time) {
 		if err := os.Chtimes(filepath.Join(dir, name), ts, ts); err != nil {
 			t.Fatalf("Chtimes %s: %v", name, err)
 		}
 	}
+	mtime("sinta-r1-20261202_010000.db", time.Date(2026, 12, 2, 1, 0, 0, 0, time.UTC))
 	mtime("sinta-r1-20261203_070703.db", time.Date(2026, 12, 3, 7, 7, 3, 0, time.UTC))
 	mtime("sinta-r1-20261203-freshA3.db", time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC))
 

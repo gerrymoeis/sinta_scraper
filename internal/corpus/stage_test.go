@@ -2,10 +2,13 @@ package corpus
 
 import (
 	"path/filepath"
+	"reflect"
 	"sinta-scraper/internal/sinta"
 	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -42,6 +45,20 @@ func (m *mockGetter) set(url, body string, status int) {
 		body   string
 		status int
 	}{body, status}
+}
+
+// syncGetter = mockGetter + mutex: hits map non-thread-safe → wajib
+// dibungkus saat mock dipakai pool paralel (Tahap 1) — hitungan GET tetap
+// utuh, urutan kebebasan worker tak mengubahnya.
+type syncGetter struct {
+	mu sync.Mutex
+	g  *mockGetter
+}
+
+func (s *syncGetter) GetPlain(u, ref string) ([]byte, int, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.g.GetPlain(u, ref)
 }
 
 const oaiPage1J1 = `<?xml version="1.0" encoding="UTF-8"?>
@@ -167,7 +184,7 @@ func corpusMock() *mockGetter {
 	return m
 }
 
-func corpusCfg(m *mockGetter) StageConfig {
+func corpusCfg(m PlainGetter) StageConfig {
 	return StageConfig{
 		Client: m,
 		VolN:   1,
@@ -328,6 +345,85 @@ func TestStageCorpusStopGraceful(t *testing.T) {
 			t.Errorf("GET = %d — mau 0", n)
 		}
 	})
+
+	t.Run("paralel sebelum mulai", func(t *testing.T) {
+		// Tahap 1 (5 Des 2026): dgn pool N worker, gate stop di dispatcher
+		// wajib mengunci antrian di cek PERTAMANYA — 0 GET, identik serial.
+		stopflag.Reset()
+		defer stopflag.Reset()
+		stopflag.Request()
+		st := seedCorpusDB(t, false, false)
+
+		g := corpusMock()
+		rep, err := RunCorpusStage(st, StageConfig{Client: g, Workers: 4})
+		if err != nil {
+			t.Fatalf("RunCorpusStage: %v", err)
+		}
+		if rep.Verified {
+			t.Error("Verified = true saat stop (paralel)")
+		}
+		if !strings.HasPrefix(rep.VerifyMsg, "STOPPED") {
+			t.Errorf("VerifyMsg = %q — mau diawali STOPPED", rep.VerifyMsg)
+		}
+		if rep.Processed != 0 {
+			t.Errorf("Processed = %d — tak boleh ada unit diproses", rep.Processed)
+		}
+		if n := totalHits(g); n != 0 {
+			t.Errorf("GET = %d — mau 0", n)
+		}
+	})
+}
+
+// TestStageCorpusParalel — Tahap 1 (5 Des 2026): pool N worker per jurnal
+// wajib IDENTIK dgn serial — seluruh counter report, pola GET (hits), dan
+// tulis DB sama persis. Bukti paralelisme tak mengubah hasil (skala #1);
+// jalankan dgn `go test -race` utk membuktikan aman-konkuren.
+func TestStageCorpusParalel(t *testing.T) {
+	stSerial := seedCorpusDB(t, true, true) // 4 jurnal campur: j1 OK · j2 nocanon · j3 mati · j4 kosong
+	stPar := seedCorpusDB(t, true, true)
+	mS := corpusMock()
+	mP := corpusMock()
+
+	cfgS := corpusCfg(mS) // Workers=0 → serial (default ≤0 → 1)
+	cfgP := corpusCfg(&syncGetter{g: mP})
+	cfgP.Workers = 4
+
+	repS, err := RunCorpusStage(stSerial, cfgS)
+	if err != nil {
+		t.Fatalf("serial: %v", err)
+	}
+	repP, err := RunCorpusStage(stPar, cfgP)
+	if err != nil {
+		t.Fatalf("paralel: %v", err)
+	}
+	if !reflect.DeepEqual(repS, repP) {
+		t.Errorf("report paralel ≠ serial:\n serial  =%+v\n paralel =%+v", *repS, *repP)
+	}
+	if !reflect.DeepEqual(mS.hits, mP.hits) {
+		t.Errorf("pola GET paralel ≠ serial:\n serial  =%v\n paralel =%v", mS.hits, mP.hits)
+	}
+	// Tulis DB identik: j1 = 3 baris (vol lama + deleted di-skip); j2/j3/j4 = 0.
+	for _, id := range []int64{2, 3, 4} {
+		if rows, err := stPar.Articles(id); err != nil || len(rows) != 0 {
+			t.Errorf("paralel Articles j%d = %d err=%v — mau 0", id, len(rows), err)
+		}
+	}
+	rowsS, err1 := stSerial.Articles(1)
+	rowsP, err2 := stPar.Articles(1)
+	if err1 != nil || err2 != nil || len(rowsS) != 3 || len(rowsP) != 3 {
+		t.Fatalf("Articles j1 serial/paralel = %d/%d err=%v/%v — mau 3/3", len(rowsS), len(rowsP), err1, err2)
+	}
+	recIDs := func(rows []storage.ArticleRow) []string {
+		out := make([]string, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, r.RecordID)
+		}
+		sort.Strings(out)
+		return out
+	}
+	if !reflect.DeepEqual(recIDs(rowsS), recIDs(rowsP)) {
+		t.Errorf("RecordID j1 serial/paralel = %v/%v — mau identik", recIDs(rowsS), recIDs(rowsP))
+	}
 }
 
 func TestStageCorpusHappyPath(t *testing.T) {
