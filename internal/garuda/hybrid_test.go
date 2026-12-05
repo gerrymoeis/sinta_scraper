@@ -12,8 +12,6 @@ import (
 	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
-
-	"sinta-scraper/internal/sinta"
 )
 
 // fakeFetch = challengeFetcher bertingkat: jawaban diambil berurutan dari
@@ -427,7 +425,6 @@ func newTestClient(hyb *Hybrid, tr http.RoundTripper) *Client {
 		http:     &http.Client{Transport: tr},
 		ua:       "ua-riset-test",
 		stage:    "test-hybrid",
-		limiter:  sinta.NewLimiter(0, 0),
 		backoffs: []time.Duration{time.Millisecond},
 		hyb:      hyb,
 	}

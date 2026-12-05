@@ -7,12 +7,15 @@ import (
 	"net/url"
 	"sinta-scraper/internal/metrics"
 	"sinta-scraper/internal/sinta"
+	"strings"
+	"sync"
 	"time"
 )
 
 // Client HTTP skeleton Garuda (doc 30 §13.5 — dipakai Q3 utk harvest &
 // probe; Q4/E1–E6 TINGKAT MENAMBAH, bukan menulis ulang): limiter jeda
-// acak global, retry backoff, UA hibrida, referer setara kebiasaan project.
+// acak PER-HOST (T3 — 5 Des 2026), retry backoff, UA hibrida, referer
+// setara kebiasaan project.
 // Q4-integrasi hybrid (doc 35, approve 4 Okt): jalur std (UA riset D2)
 // tetap primer; balasan 403 di-fallback ke Hybrid (tls-client + solver
 // on-demand) — lihat Get.
@@ -21,23 +24,55 @@ const DefaultReferer = "https://garuda.kemdiktisaintek.go.id/journal"
 type Client struct {
 	http     *http.Client
 	ua       string
-	stage    string // nama stage metrics (jalur hibrida dicatat manual)
-	limiter  *sinta.Limiter
+	stage    string          // nama stage metrics (jalur hibrida dicatat manual)
 	backoffs []time.Duration // jeda antar percobaan (pola Session sinta)
 	hyb      *Hybrid         // fallback anti-WAF (dipakai hanya saat 403)
+
+	// T3 — limiter PER HOST (bukan global per client): tiap host tetap
+	// jeda [minDelay, maxDelay] antar request-nya sendiri (kesopanan per
+	// server identik dgn limiter global), tetapi worker berbeda boleh
+	// menutupi latensi ke host berbeda secara paralel. Diisi lazy oleh
+	// limiterFor (Client literal di test juga sah — delay 0,0 default).
+	mu       sync.Mutex
+	limiters map[string]*sinta.Limiter
+	minDelay time.Duration
+	maxDelay time.Duration
 }
 
-// NewClient membuat client dgn stage metrics, delay acak [minDelay, maxDelay],
-// dan backoff retry {2s, 5s, 15s}.
+// NewClient membuat client dgn stage metrics, delay acak [minDelay, maxDelay]
+// PER HOST, dan backoff retry {2s, 5s, 15s}.
 func NewClient(stage, userAgent string, minDelay, maxDelay time.Duration) *Client {
 	return &Client{
 		http:     sinta.NewHTTPClient(stage),
 		ua:       userAgent,
 		stage:    stage,
-		limiter:  sinta.NewLimiter(minDelay, maxDelay),
 		backoffs: []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second},
 		hyb:      NewHybrid(),
+		minDelay: minDelay,
+		maxDelay: maxDelay,
 	}
+}
+
+// limiterFor = limiter milik host pada rawURL (T3). Host di-lowercase agar
+// key stabil; URL rusak / tanpa host → key "" (limiter fallback — Wait tetap
+// dihormati, tak pernah panic). Map dibuat lazy supaya Client literal test
+// (tanpa NewClient) tetap sah.
+func (c *Client) limiterFor(rawURL string) *sinta.Limiter {
+	host := ""
+	if u, err := url.Parse(rawURL); err == nil {
+		host = strings.ToLower(u.Host)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.limiters == nil {
+		c.limiters = make(map[string]*sinta.Limiter)
+	}
+	l, ok := c.limiters[host]
+	if !ok {
+		l = sinta.NewLimiter(c.minDelay, c.maxDelay)
+		c.limiters[host] = l
+	}
+	return l
 }
 
 // stdGet = satu GET jalur riset (UA proyek; metrics dicatat MetricsTransport
@@ -101,7 +136,7 @@ func (c *Client) get(rawURL, referer string) ([]byte, int, string, error) {
 	var status int
 	final := ""
 	for attempt := 0; ; attempt++ {
-		c.limiter.Wait()
+		c.limiterFor(rawURL).Wait()
 		body, st, sf, err := c.stdGet(rawURL, referer)
 		status = st
 		final = sf
@@ -154,9 +189,9 @@ const maxBodyPlain = 4 << 20
 // adanya — 403/429 BUKAN mati dan tak memicu solve browser; strategi retry
 // (1× transien) dipegang driver supaya pagu GET terkontrol per percobaan.
 // Mengembalikan final URL setelah redirect otomatis http.Client (untuk
-// kolom journal_urls.final_url). Limiter jeda global tetap dihormati.
+// kolom journal_urls.final_url). Limiter jeda per-host (T3) tetap dihormati.
 func (c *Client) GetPlain(rawURL, referer string) ([]byte, int, string, error) {
-	c.limiter.Wait()
+	c.limiterFor(rawURL).Wait()
 	req, err := sinta.NewGET(rawURL, c.ua, referer)
 	if err != nil {
 		return nil, 0, "", err

@@ -35,8 +35,8 @@ func main() {
 	journalIDs := flag.String("journal", "", "scope stage corpus, volume & ojs: daftar ID jurnal (mis. 673,689 — di PowerShell WAJIB kutip) | kosong = semua — utk smoke C6 & re-run per jurnal (doc 43 §5.7)")
 	// Teknis bagaimana scrape berjalan
 	workers := flag.Int("workers", 4, "jumlah worker goroutine")
-	minDelay := flag.Duration("min-delay", 1*time.Second, "delay minimum global antar request")
-	maxDelay := flag.Duration("max-delay", 3*time.Second, "delay maksimum global antar request")
+	minDelay := flag.Duration("min-delay", 1*time.Second, "delay minimum antar request KE HOST YANG SAMA (kesopanan per server — T3; lintas host boleh paralel)")
+	maxDelay := flag.Duration("max-delay", 3*time.Second, "delay maksimum antar request ke host yang sama (pasangan -min-delay)")
 	userAgent := flag.String("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 sinta-scraper/0.1 (riset-akademik; gerry.23164@mhs.unesa.ac.id)", "header User-Agent — hibrida: prefix browser (filter server) + identitas & kontak asli")
 	// Output folder
 	dbPath := flag.String("db", "", "path file SQLite output; KOSONG (default) = auto-unique per run: data/sinta-r<rank>-<run_id>.db (B1 — tak pernah menimpa file lama / anti-WrongDB); isi eksplisit utk resume produksi")
