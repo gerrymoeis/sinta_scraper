@@ -3,6 +3,8 @@ package ojs
 import (
 	"encoding/json"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"sinta-scraper/internal/stopflag"
@@ -61,6 +63,7 @@ type StageConfig struct {
 	MaxPolicy  int           // link policy/jurnal (≤0 → DefaultMaxPolicy)
 	RetryDelay time.Duration // jeda antar retry transien (0 = tanpa jeda — test)
 	FixtureDir string        // A3b: fixture view-*.html utk kandidat home ("" → DefaultFixtureDir)
+	Workers    int           // Tahap T4 (6 Des 2026): pool worker PER JURNAL (≤0 → 1 = pola lama; flag -workers)
 	Logf       func(format string, args ...any)
 }
 
@@ -85,6 +88,28 @@ type StageReport struct {
 	VerifyMsg string
 }
 
+// merge = akumulasi counter dari report worker lokal ke rep koordinator.
+// HANYA dipanggil dari goroutine koordinator (RunOJSStage) — tanpa lock.
+// Field non-counter sengaja TIDAK disentuh: Target/FixtureCand sudah di-set
+// di awal; Skip dihitung koordinator sebelum antre; Verified/VerifyMsg diisi
+// stageVerify/STOPPED di akhir. Setiap jurnal terminal di tepat SATU kategori
+// → invariant drift stageVerify (Σ kategori = Target) tetap valid baik serial
+// maupun paralel (pola Tahap 1 corpus & Tahap 2 volume).
+func (r *StageReport) merge(o *StageReport) {
+	r.Skip += o.Skip
+	r.NoCandidate += o.NoCandidate
+	r.Resolved += o.Resolved
+	r.NoCanonical += o.NoCanonical
+	r.Err += o.Err
+	r.Unreachable += o.Unreachable
+	r.FeesFound += o.FeesFound
+	r.NoFeePage += o.NoFeePage
+	r.PolicyGET += o.PolicyGET
+	r.PolicyErr += o.PolicyErr
+	r.PolicyPartial += o.PolicyPartial
+	r.Repaired += o.Repaired
+}
+
 // RunOJSStage = orkestrator stage ojs (F3.3). Error hanya utk kegagalan fatal
 // (db/query/target kosong); kegagalan per-jurnal masuk report → Verified=false
 // → exit code jujur dari main; resume mengulang hanya yang belum terminal.
@@ -103,6 +128,10 @@ func RunOJSStage(store *storage.Store, cfg StageConfig) (*StageReport, error) {
 	maxPolicy := cfg.MaxPolicy
 	if maxPolicy <= 0 {
 		maxPolicy = DefaultMaxPolicy
+	}
+	workers := cfg.Workers
+	if workers < 1 {
+		workers = 1
 	}
 
 	rep := &StageReport{}
@@ -129,39 +158,125 @@ func RunOJSStage(store *storage.Store, cfg StageConfig) (*StageReport, error) {
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("target kosong — tidak ada baris journals utk scope -rank ini (cek -rank & isi db)")
 	}
-	logf("[ojs] target = %d baris (refresh=%v maxCand=%d maxPolicy=%d)",
-		len(targets), cfg.Refresh, maxCand, maxPolicy)
+	logf("[ojs] target = %d baris (refresh=%v maxCand=%d maxPolicy=%d workers=%d)",
+		len(targets), cfg.Refresh, maxCand, maxPolicy, workers)
 
 	// A3b (approve 3 Des 2026): kandidat "Home Page" dari fixture view-*.html
 	// (OFFLINE 0 GET — pola e7gHomeMap) utk jurnal BELUM resolved; kandidat
 	// baru di-Upsert + diappend ke targets supaya di-GET di loop berjalan.
 	rep.FixtureCand = fixtureHomeCandidates(store, cfg, targets, logf)
 
+	// Resume skip dihitung koordinator SEBELUM antre (fakta, bukan aksi —
+	// pola Tahap 2 volume): deterministik sama serial/paralel; unit complete
+	// memang 0 GET (tetap tercatat jujur di Skip). Keputusan skip hanya
+	// membaca field target yang sudah dimuat di OjsTargets — aman di sini.
+	pending := make([]int, 0, len(targets))
 	for i := range targets {
-		if stopflag.Stopped() {
-			// Stop graceful (Tahap 2e): unit berjalan (jurnal ke-i) sudah
-			// tuntas — berhenti sebelum unit berikutnya; verify diganti
-			// STOPPED (stageVerify dilewati — hitungan sengaja tak dinilai).
-			rep.Verified = false
-			rep.VerifyMsg = fmt.Sprintf("STOPPED — permintaan user setelah %d/%d jurnal; sisanya belum diproses (resume mengulang yang belum)",
-				i, rep.Target)
-			logf("[ojs] %s", rep.VerifyMsg)
-			return rep, nil
-		}
-		t := &targets[i]
 		// Q2 (approve user 2 Des 2026): raw-only (tanpa info terstruktur &
 		// belum penelusuran depth-2) TIDAK di-skip — halaman fee mungkin ada
 		// di sub-halaman (bukti 93 raw-only). FeeUnexplored=false (sudah ada
 		// nominal / marker nested_searched / fees kosong-total) = final → skip.
-		if !cfg.Refresh && t.Resolved && !feeUnexplored(t.AuthorFees) {
+		if !cfg.Refresh && targets[i].Resolved && !feeUnexplored(targets[i].AuthorFees) {
 			rep.Skip++
 			continue
 		}
-		if err := processJournal(store, cfg, rep, t, maxCand, maxPolicy, logf); err != nil {
-			return nil, err // fatal db — bukan kegagalan per-jurnal
-		}
+		pending = append(pending, i)
 	}
 
+	// ── Pool: dispatcher → N worker → merge di koordinator ──
+	// (Tahap T4 paralelisme 6 Des 2026 — pola identik Tahap 1 corpus & Tahap 2
+	//  volume; jaminan sama: laju request dijaga limiter per-host client (T3)
+	//  · tulis DB single-writer (SetMaxOpenConns(1)+WAL) · koordinator
+	//  satu-satunya penulis rep (worker pakai StageReport lokal → merge,
+	//  aman -race) · checkpoint per jurnal idempoten · stop graceful.)
+	type jresult struct {
+		local StageReport // counter terminal jurnal ini (0 bila fatal sebelum tulis)
+		err   error       // fatal db — bukan kegagalan per-jurnal
+	}
+	var (
+		wg      sync.WaitGroup
+		fatal   atomic.Bool // kegagalan fatal db → dispatcher & worker berhenti
+		stopHit atomic.Bool // stop diamati dispatcher ATAU worker sebelum unit mulai
+	)
+	jobs := make(chan int)                 // dispatcher → worker (backpressure alami)
+	results := make(chan jresult, workers) // worker → koordinator (buffer = workers)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if fatal.Load() {
+					continue // db sudah rusak — jangan mulai unit baru
+				}
+				if stopflag.Stopped() {
+					// Stop graceful: unit sudah diantar ke worker tapi BELUM
+					// mulai diproses → lepas (bukan in-flight); TANPA hasil →
+					// tak dihitung done. Cek di worker (bukan hanya dispatcher)
+					// wajib: dengan N worker, dispatcher bisa mengantre unit
+					// berikutnya SEBELUM stop terpicu di unit sebelumnya —
+					// tanpa cek ini unit ke-2 ikut diproses (test stop ojs
+					// "di tengah loop" menuntut j2 TAK disentuh).
+					stopHit.Store(true)
+					continue
+				}
+				var local StageReport
+				if err := processJournal(store, cfg, &local, &targets[i], maxCand, maxPolicy, logf); err != nil {
+					fatal.Store(true)
+					results <- jresult{err: err}
+					continue
+				}
+				results <- jresult{local: local}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+	go func() { // dispatcher
+		defer close(jobs)
+		for _, i := range pending {
+			if stopflag.Stopped() {
+				// Stop SEBELUM unit ini diantar — berhenti mengantre; unit
+				// in-flight (sudah di worker) tetap tuntas, sisanya resume.
+				stopHit.Store(true)
+				return
+			}
+			if fatal.Load() {
+				return
+			}
+			jobs <- i
+		}
+	}()
+
+	done := 0 // jurnal tuntas diterima koordinator (termasuk in-flight saat stop)
+	var fatalErr error
+	for r := range results {
+		if r.err != nil {
+			if fatalErr == nil {
+				fatalErr = r.err
+			}
+			continue
+		}
+		rep.merge(&r.local)
+		done++
+	}
+	if fatalErr != nil {
+		return nil, fatalErr // fatal db — pola serial: report dibuang
+	}
+	if stopHit.Load() {
+		// Stop graceful: unit in-flight sudah tuntas (done mencakupnya);
+		// verify diganti STOPPED (stageVerify dilewati — hitungan sengaja
+		// tak dinilai). Beda halus dgn loop serial lama: Skip sudah dihitung
+		// koordinator untuk SEMUA unit (bukan berhenti di titik stop) —
+		// pola volume; angka tetap jujur (unit memang complete dari run lalu).
+		rep.Verified = false
+		rep.VerifyMsg = fmt.Sprintf("STOPPED — permintaan user setelah %d/%d jurnal; sisanya belum diproses (resume mengulang yang belum)",
+			rep.Skip+done, rep.Target)
+		logf("[ojs] %s", rep.VerifyMsg)
+		return rep, nil
+	}
 	if err := stageVerify(store, cfg, rep, logf); err != nil {
 		return nil, err
 	}

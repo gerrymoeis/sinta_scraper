@@ -376,6 +376,7 @@ func main() {
 			Refresh:    *refresh,
 			Client:     garuda.NewClient("ojs", *userAgent, *minDelay, *maxDelay),
 			RetryDelay: 2 * time.Second,
+			Workers:    *workers, // Tahap T4: pool per jurnal (sama dgn -workers sinta/corpus/volume)
 			Logf:       log.Printf,
 		})
 		log.Printf("stage ojs durasi: %.1fs", time.Since(ojsStart).Seconds())

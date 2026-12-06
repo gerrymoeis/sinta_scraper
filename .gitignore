@@ -8,6 +8,7 @@
 *.exe
 *.test
 *.out
+*.dump.sql
 cpu.prof
 mem.prof
 

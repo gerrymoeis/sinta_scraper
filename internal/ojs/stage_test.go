@@ -2,10 +2,12 @@ package ojs
 
 import (
 	"path/filepath"
+	"reflect"
 	"sinta-scraper/internal/sinta"
 	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -40,6 +42,20 @@ func (f *fakeGetter) GetPlain(rawURL, referer string) ([]byte, int, string, erro
 		return nil, 404, rawURL, nil // URL tak dikenal = 404 jujur
 	}
 	return r.body, r.status, r.final, r.err
+}
+
+// syncGetter = fakeGetter + mutex: gets/hits non-thread-safe → wajib dibungkus
+// saat mock dipakai pool paralel (Tahap T4 — pola syncGetter volume); hitungan
+// GET tetap utuh, urutan kebebasan worker tak mengubahnya.
+type syncGetter struct {
+	mu sync.Mutex
+	g  *fakeGetter
+}
+
+func (s *syncGetter) GetPlain(rawURL, referer string) ([]byte, int, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.g.GetPlain(rawURL, referer)
 }
 
 // homeOJS = halaman home OJS dgn link fee (≥1KB utk ambang canonical).
@@ -791,5 +807,175 @@ func TestStageSintaKandidatA1(t *testing.T) {
 	}
 	if !strings.Contains(flags, FlagSourceResolved) {
 		t.Errorf("flags = %q, want SOURCE_RESOLVED", flags)
+	}
+}
+
+// ==== Tahap T4 (6 Des 2026): pool worker PER JURNAL ====
+
+// ojsParMock = mock GET utk TestStageOjsParalel (pola campuran 5 jurnal):
+// j1 happy path (stub sinta kalah + OJS garuda menang + halaman fee Millah) ·
+// j3 404 final · j5 home tanpa link fee (NO_FEE_PAGE). j2 tanpa kandidat dan
+// j4 skip resume = TANPA GET (tak ada entri mock — URL tak dikenal = 404 jujur
+// bila ke-GET, tapi keduanya memang 0 GET).
+func ojsParMock() map[string]fakeResp {
+	return map[string]fakeResp{
+		"http://j1.sinta.test/": {body: []byte("stub"), status: 200, final: "http://j1.sinta.test/"},
+		"https://j1.garuda.test/": {
+			body: homeOJS(true), status: 200, final: "https://j1.garuda.test/",
+		},
+		"https://j1.garuda.test/index.php/about/fees": {
+			body: []byte(feePageMillah), status: 200, final: "https://j1.garuda.test/index.php/about/fees",
+		},
+		"https://j3.test/": {status: 404, final: "https://j3.test/"},
+		"https://j5.test/": {body: homeOJS(false), status: 200, final: "https://j5.test/"},
+	}
+}
+
+// seedOjsParalel = seed identik utk pasangan serial/paralel: 5 jurnal campuran
+// pola (happy / tanpa kandidat / 404 / skip-resume / home tanpa fee page).
+func seedOjsParalel(t *testing.T) *storage.Store {
+	t.Helper()
+	st, err := storage.Open(filepath.Join(t.TempDir(), "par.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	seedJournal(t, st, 1, map[string]string{
+		"http://j1.sinta.test/":   "sinta",
+		"https://j1.garuda.test/": "garuda",
+	}, "")
+	seedJournal(t, st, 2, nil, "") // tanpa kandidat → NoCandidate, 0 GET
+	seedJournal(t, st, 3, map[string]string{"https://j3.test/": "sinta"}, "")
+	seedJournal(t, st, 4, map[string]string{"https://j4.test/": "sinta"}, "")
+	// j4: terminal LAMA + fee final (HasFee → feeUnexplored=false) → skip 0 GET.
+	if err := st.SetPhase2(4, "", []string{FlagSourceResolved}, nil, ""); err != nil {
+		t.Fatalf("SetPhase2 j4: %v", err)
+	}
+	if _, err := st.SetAuthorFees(4, `{"publish":[{"amount":100000,"currency":"IDR"}]}`); err != nil {
+		t.Fatalf("SetAuthorFees j4: %v", err)
+	}
+	seedJournal(t, st, 5, map[string]string{"https://j5.test/": "sinta"}, "")
+	return st
+}
+
+// ojsParState = snapshot state DB SATU jurnal utk perbandingan serial vs
+// paralel. Timestamp (checked_at / retrieved_at) DIBUANG — nilai wall-clock
+// run pasti beda; sisanya (flags, fees, provenance, kandidat+status, policy)
+// wajib identik (skala #1 validitas — pola Tahap 1/2).
+type ojsParState struct {
+	FlagsErr string // "" bila Phase2Flags sukses (baris phase2 absen = jurnal tanpa tulis flag — identik dua run)
+	Flags    string
+	Fees     string
+	ProvErr  string // "" bila Provenance sukses (baris enrichment absen = err identik dua run)
+	Prov     map[string]storage.ProvEntry
+	Cands    []storage.OjsCand
+	Policy   map[string]storage.PolicyPrev
+}
+
+// ojsParSnap = baca state semua jurnal dgn timestamp dinormalkan.
+func ojsParSnap(t *testing.T, st *storage.Store) map[int64]ojsParState {
+	t.Helper()
+	targets, err := st.OjsTargets(nil)
+	if err != nil {
+		t.Fatalf("OjsTargets: %v", err)
+	}
+	out := map[int64]ojsParState{}
+	for _, tg := range targets {
+		flags, ferr := st.Phase2Flags(tg.ID)
+		if ferr != nil {
+			flags = "" // baris phase2 absen (j2 tanpa kandidat — tanpa tulis flag)
+		}
+		fees, err := st.AuthorFees(tg.ID)
+		if err != nil {
+			t.Fatalf("AuthorFees j%d: %v", tg.ID, err)
+		}
+		prov, perr := st.Provenance(tg.ID)
+		if perr == nil {
+			for k, v := range prov {
+				v.RetrievedAt = "" // wall-clock — dibuang
+				prov[k] = v
+			}
+		}
+		pol, err := st.PolicyPrevMap(tg.ID)
+		if err != nil {
+			t.Fatalf("PolicyPrevMap j%d: %v", tg.ID, err)
+		}
+		for k, v := range pol {
+			v.CheckedAt = "" // wall-clock — dibuang
+			pol[k] = v
+		}
+		cands := tg.Candidates
+		for i := range cands {
+			cands[i].CheckedAt = "" // wall-clock — dibuang
+		}
+		ps := ojsParState{Flags: flags, Fees: fees, Prov: prov, Cands: cands, Policy: pol}
+		if ferr != nil {
+			ps.FlagsErr = ferr.Error() // deterministik (baris absen) — dua run sama
+		}
+		if perr != nil {
+			ps.ProvErr = perr.Error() // deterministik (baris absen) — dua run sama
+		}
+		out[tg.ID] = ps
+	}
+	return out
+}
+
+// TestStageOjsParalel — Tahap T4: pool worker per jurnal menghasilkan report ·
+// pola GET · dan tulis DB IDENTIK dgn serial (skala #1 validitas). Bukti
+// paralelisme tak mengubah hasil; jalankan dgn `go test -race` utk membuktikan
+// aman-konkuren (pola TestStageVolumeParalel).
+func TestStageOjsParalel(t *testing.T) {
+	stSerial := seedOjsParalel(t)
+	stPar := seedOjsParalel(t)
+	gS := &fakeGetter{responses: ojsParMock(), hits: map[string]int{}}
+	gP := &fakeGetter{responses: ojsParMock(), hits: map[string]int{}}
+
+	repS, err := RunOJSStage(stSerial, StageConfig{Client: gS, RetryDelay: 0}) // Workers=0 → 1 (pool serial)
+	if err != nil {
+		t.Fatalf("serial: %v", err)
+	}
+	repP, err := RunOJSStage(stPar, StageConfig{Client: &syncGetter{g: gP}, RetryDelay: 0, Workers: 4})
+	if err != nil {
+		t.Fatalf("paralel: %v", err)
+	}
+	if !reflect.DeepEqual(repS, repP) {
+		t.Errorf("report paralel ≠ serial:\n serial  =%+v\n paralel =%+v", *repS, *repP)
+	}
+	// Nilai absolut serial (paralel = serial via DeepEqual di atas):
+	// 5 jurnal → skip 1 (j4) + nocand 1 (j2) + resolved 2 (j1 fee + j5
+	// no-fee-page) + nocanon 1 (j3 404); drift 0 (Σ kategori = target).
+	// GET: j1 = 2 kandidat + 2 policy (fees + about lolos filter — score 0
+	// tetap sah §7.3) · j3 = 1 · j5 = 1 home + 1 policy about = 7 total,
+	// PolicyGET = 3. VERIFIED hijau (db 3 = skip 1 + resolved 2).
+	if repS.Target != 5 || repS.Skip != 1 || repS.NoCandidate != 1 ||
+		repS.Resolved != 2 || repS.NoCanonical != 1 || repS.Err != 0 ||
+		repS.Unreachable != 0 || repS.FeesFound != 1 || repS.NoFeePage != 1 ||
+		repS.PolicyGET != 3 || repS.PolicyErr != 0 || repS.PolicyPartial != 0 ||
+		repS.Repaired != 0 || repS.FixtureCand != 0 || !repS.Verified {
+		t.Errorf("serial report = %+v — mau target=5 skip=1 nocand=1 resolved=2 nocanon=1 fees=1 nofeepage=1 policyGET=3 verified=true",
+			*repS)
+	}
+	if !reflect.DeepEqual(gS.hits, gP.hits) {
+		t.Errorf("pola GET paralel ≠ serial:\n serial  =%v\n paralel =%v", gS.hits, gP.hits)
+	}
+	if gS.gets != 7 || gP.gets != 7 {
+		t.Errorf("GET serial/paralel = %d/%d — mau 7/7", gS.gets, gP.gets)
+	}
+	// Tulis DB identik: flags · author_fees · provenance (tanpa timestamp) ·
+	// kandidat journal_urls (tanpa checked_at) · baris policy (tanpa checked_at).
+	snapS := ojsParSnap(t, stSerial)
+	snapP := ojsParSnap(t, stPar)
+	if !reflect.DeepEqual(snapS, snapP) {
+		for id := range snapS {
+			if !reflect.DeepEqual(snapS[id], snapP[id]) {
+				t.Errorf("j%d DB serial ≠ paralel:\n serial  =%+v\n paralel =%+v",
+					id, snapS[id], snapP[id])
+			}
+		}
+		for id := range snapP {
+			if _, ok := snapS[id]; !ok {
+				t.Errorf("j%d hanya ada di paralel", id)
+			}
+		}
 	}
 }
