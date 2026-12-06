@@ -1,5 +1,8 @@
 # Output runtime — hasil run, bukan source
 /data/
+/garuda/
+*.log
+/metrics.json
 
 # Artefak build & profiling
 *.exe
