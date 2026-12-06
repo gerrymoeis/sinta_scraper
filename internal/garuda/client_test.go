@@ -1,12 +1,15 @@
 package garuda
 
-// ==== client_test.go — T3 limiter PER HOST (5 Des 2026) ====
+// ==== client_test.go — T3 limiter PER HOST (5 Des 2026) · T5 delay
+// khusus per-host (6 Des 2026) ====
 //
-// 2 kasus: (1) keying deterministik — host sama berbagi limiter, host beda
+// 3 kasus: (1) keying deterministik — host sama berbagi limiter, host beda
 // terpisah, URL rusak jatuh ke fallback, aman konkuren; (2) bukti overlap —
 // 2 host paralel masing-masing 3 GET selesai jauh lebih cepat daripada
 // 6 slot serial (limiter global lama), sambil tetap menghormati jeda per
-// host. Jalankan dgn `go test -race` utk membuktikan aman-konkuren.
+// host; (3) override T5 — host khusus (crossref/garuda) memakai jeda
+// [0,5..1,0]s, host lain tak tersentuh, -no-delay mematikan override.
+// Jalankan dgn `go test -race` utk membuktikan aman-konkuren.
 
 import (
 	"net/http"
@@ -96,5 +99,46 @@ func TestLimiterPerHostParalel(t *testing.T) {
 	}
 	if elapsed >= 175*time.Millisecond {
 		t.Errorf("elapsed = %v — per-host harus menutupi latensi lintas host (limiter global lama ≥250ms)", elapsed)
+	}
+}
+
+// TestHostDelayOverride — T5 (approve user 6 Des 2026): unit deterministik
+// tanpa jaringan & tanpa timing — DelayRange membaca konfigurasi limiter
+// (min/max di-set saat pembuatan, tak pernah berubah). Kebijakan:
+//   - api.crossref.org (X1) & garuda.kemdiktisaintek.go.id (G1) → [0,5..1,0]s
+//   - host lain TIDAK tersentuh → jeda client [1..3]s
+//   - client -no-delay (0,0) → override ikut mati (uji bebas jeda)
+func TestHostDelayOverride(t *testing.T) {
+	c := NewClient("t5-ovr", "ua-test", time.Second, 3*time.Second)
+
+	want := func(rawURL string, min, max time.Duration) {
+		t.Helper()
+		gotMin, gotMax := c.limiterFor(rawURL).DelayRange()
+		if gotMin != min || gotMax != max {
+			t.Errorf("limiter %s: jeda = [%v..%v], mau [%v..%v]", rawURL, gotMin, gotMax, min, max)
+		}
+	}
+	// X1: crossref → override (host case-insensitive — key sudah lowercase).
+	want("https://API.crossref.org/journals/x", 500*time.Millisecond, time.Second)
+	// G1: garuda → override.
+	want("https://garuda.kemdiktisaintek.go.id/journal", 500*time.Millisecond, time.Second)
+	// Host lain tetap jeda client — tak ada efek samping.
+	want("https://ojs.example.test/index", time.Second, 3*time.Second)
+
+	// Override tak menyatukan keying: limiter crossref tetap terpisah dgn
+	// host lain (pointer beda) — laju per-host independen.
+	if c.limiterFor("https://api.crossref.org/y") == c.limiterFor("https://ojs.example.test/z") {
+		t.Error("host beda wajib limiter terpisah (override tak boleh menyatukan)")
+	}
+
+	// -no-delay (min=max=0): override ikut mati utk SEMUA host.
+	nd := NewClient("t5-nd", "ua-test", 0, 0)
+	gotMin, gotMax := nd.limiterFor("https://api.crossref.org/x").DelayRange()
+	if gotMin != 0 || gotMax != 0 {
+		t.Errorf("-no-delay: jeda crossref = [%v..%v], mau [0..0] (override ikut mati)", gotMin, gotMax)
+	}
+	gotMin, gotMax = nd.limiterFor("https://garuda.kemdiktisaintek.go.id/journal").DelayRange()
+	if gotMin != 0 || gotMax != 0 {
+		t.Errorf("-no-delay: jeda garuda = [%v..%v], mau [0..0] (override ikut mati)", gotMin, gotMax)
 	}
 }

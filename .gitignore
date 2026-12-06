@@ -3,6 +3,7 @@
 /garuda/
 *.log
 /metrics.json
+ab-*/
 
 # Artefak build & profiling
 *.exe

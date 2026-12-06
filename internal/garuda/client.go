@@ -39,6 +39,19 @@ type Client struct {
 	maxDelay time.Duration
 }
 
+// T5 — delay KHUSUS per-host (approve user 6 Des 2026 — X1 crossref +
+// G1 garuda): dua host ini boleh dilayani lebih cepat dari jeda global
+// [1..3]s karena pagu izin resmi mereka lebih longgar — Crossref polite
+// pool = 3 req/s dgn mailto (kita ≈1,3 req/s, 44% pagu), Garuda = satu-satunya
+// jalur harvest kita (B1: 474/474 200, nol 429 pada [1..3]s).
+// Nilai [0,5..1,0]s dipilih jauh di bawah pagu; host LAIN tak tersentuh.
+// Exception: client -no-delay (min=max=0) → override IKUT MATI supaya
+// mode uji beban tetap benar-benar tanpa jeda.
+var hostDelayOverride = map[string][2]time.Duration{
+	"api.crossref.org":             {500 * time.Millisecond, time.Second},
+	"garuda.kemdiktisaintek.go.id": {500 * time.Millisecond, time.Second},
+}
+
 // NewClient membuat client dgn stage metrics, delay acak [minDelay, maxDelay]
 // PER HOST, dan backoff retry {2s, 5s, 15s}.
 func NewClient(stage, userAgent string, minDelay, maxDelay time.Duration) *Client {
@@ -56,7 +69,8 @@ func NewClient(stage, userAgent string, minDelay, maxDelay time.Duration) *Clien
 // limiterFor = limiter milik host pada rawURL (T3). Host di-lowercase agar
 // key stabil; URL rusak / tanpa host → key "" (limiter fallback — Wait tetap
 // dihormati, tak pernah panic). Map dibuat lazy supaya Client literal test
-// (tanpa NewClient) tetap sah.
+// (tanpa NewClient) tetap sah. T5: host dalam hostDelayOverride memakai jeda
+// khususnya — kecuali client -no-delay (0,0) yang mematikan override.
 func (c *Client) limiterFor(rawURL string) *sinta.Limiter {
 	host := ""
 	if u, err := url.Parse(rawURL); err == nil {
@@ -69,7 +83,12 @@ func (c *Client) limiterFor(rawURL string) *sinta.Limiter {
 	}
 	l, ok := c.limiters[host]
 	if !ok {
-		l = sinta.NewLimiter(c.minDelay, c.maxDelay)
+		minD, maxD := c.minDelay, c.maxDelay
+		ov, hit := hostDelayOverride[host]
+		if hit && (minD > 0 || maxD > 0) { // -no-delay (0,0) → override mati
+			minD, maxD = ov[0], ov[1]
+		}
+		l = sinta.NewLimiter(minD, maxD)
 		c.limiters[host] = l
 	}
 	return l

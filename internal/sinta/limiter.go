@@ -55,3 +55,10 @@ func (l *Limiter) randDelay() time.Duration {
 	}
 	return l.min + time.Duration(rand.Int64N(int64(l.max-l.min)+1))
 }
+
+// DelayRange = jeda [min, max] konfigurasi limiter. Di-set di NewLimiter dan
+// TIDAK PERNAH berubah sesudahnya (tak ada tulis field di Wait) — jadi tanpa
+// mutex aman. Untuk observability & test T5 (delay khusus per-host).
+func (l *Limiter) DelayRange() (time.Duration, time.Duration) {
+	return l.min, l.max
+}

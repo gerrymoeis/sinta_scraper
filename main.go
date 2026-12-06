@@ -82,6 +82,14 @@ func main() {
 	defer logFile.Close()
 	log.SetOutput(io.MultiWriter(os.Stdout, logFile))
 
+	// T5 (approve 6 Des 2026): dua host khusus memakai jeda [0,5..1,0]s
+	// (X1 crossref 44% pagu polite 3 req/s; G1 garuda) — host lain jeda
+	// flag. -no-delay → tak ada jeda sama sekali (tak dicatat override).
+	if *minDelay > 0 || *maxDelay > 0 {
+		log.Printf("delay khusus per-host T5: api.crossref.org & garuda.kemdiktisaintek.go.id = [0,5s..1,0s] | host lain = [%v..%v]",
+			*minDelay, *maxDelay)
+	}
+
 	// Stop graceful (Tahap 2e): sinyal ke-1 → stopflag (unit berjalan
 	// diselesaikan dulu → ringkasan → hint → exit 130); sinyal ke-2 →
 	// paksa exit 130. Diinstal SETELAH log siap supaya pesan stop ikut
