@@ -544,20 +544,68 @@ type oaiStats struct {
 	Partial bool // Unique < Total → kelengkapan TAK terbukti (R2)
 }
 
-// fetchListRecords = loop ListRecords?metadataPrefix=oai_dc + resumptionToken
-// (cap cfg.MaxPages / DefaultMaxPages). Return semua record (termasuk deleted —
-// FilterLatestVolume yang buang) + oaiStats (R1). OAI mati/parse-err = error
-// bernama (caller kategori OAIMatik) TANPA stats (defisit gagal-total ≠
-// defisit server — jangan tercampur).
-// Body disanitize (O-C4) sebelum parse — server OAI riil
-// kirim U+0000/U+0002 di tengah XML valid (audit G14: 16 jurnal).
-// Fallback http→https (C6-D): 8 dari 45 jurnal "server-side" = server sudah
-// hanya layani https (http ditutup/404/5xx) — cek HANYA di halaman-1 & saat
-// gagal (0 GET tambahan bila http normal).
-// R1 dedupe: identifier sama di halaman berbeda = record terlewat bukan
-// record baru → dibuang (tulis ganda 3,6% di C1 — doc 46 §A.3); jurnal sehat
-// tanpa duplikat = keluaran IDENTIK (nol dampak).
+// fetchListRecords = langkah-1 (rentang penuh, URL identik perilaku lama) +
+// R3 partisi ADAPTIF bila defisit. Return: semua record + oaiStats akhir.
+// OAI mati/parse-err = error bernama (caller kategori OAIMatik) TANPA stats.
 func fetchListRecords(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIRecord, oaiStats, error) {
+	all, stats, base, err := fetchWindow(cfg, rep, oaiBase, "", "")
+	if err != nil {
+		return nil, oaiStats{}, err
+	}
+	if !stats.Partial {
+		return all, stats, nil // sehat → R3 tak dipanggil (0 GET tambahan)
+	}
+	// ==== R3 (doc 46 §6): defisit (unik < total server) → partisi from/until
+	// adaptif. Hasil partisi di-UNION ke langkah-1: union hanya MENAMBAH →
+	// jaring pengaman #1 — partisi gagal pun tak pernah lebih buruk dari
+	// tanpa R3. Dup antar-langkah BUKAN bug server (overlap by design) → tak
+	// dihitung; Dup internal tiap rantai tetap jujur terhitung.
+	partRecs, partDup, perr := partitionAdaptif(cfg, rep, base)
+	seen := make(map[string]bool, len(all)+len(partRecs))
+	for _, r := range all {
+		if r.Identifier != "" {
+			seen[r.Identifier] = true
+		}
+	}
+	for _, r := range partRecs {
+		if r.Identifier != "" {
+			if seen[r.Identifier] {
+				continue
+			}
+			seen[r.Identifier] = true
+		}
+		all = append(all, r)
+	}
+	stats.Unique = len(all)
+	stats.Dup += partDup
+	stats.Partial = stats.Total > 0 && int64(stats.Unique) < stats.Total
+	if cfg.Logf != nil {
+		switch {
+		case perr != nil:
+			cfg.Logf("[corpus] R3 partisi GAGAL: %v — union sejauh ini dipertahankan", perr)
+		case stats.Partial:
+			cfg.Logf("[corpus] R3 partisi: unik akhir %d < server total %d → MASIH KURANG", stats.Unique, stats.Total)
+		default:
+			cfg.Logf("[corpus] R3 partisi: unik akhir %d ≥ server total %d → LENGKAP TERBUKTI", stats.Unique, stats.Total)
+		}
+	}
+	return all, stats, nil
+}
+
+// fetchWindow = loop inti ListRecords?metadataPrefix=oai_dc + resumptionToken
+// (cap cfg.MaxPages / DefaultMaxPages), dipecah dari fetchListRecords utk R3:
+// from/until kosong = rentang penuh (URL langkah-1 PERSIS perilaku lama);
+// terisi = satu window partisi. Return base kerja (upgrade http→https bila
+// terjadi) supaya langkah partisi lanjut di scheme yang terbukti jalan.
+// Body disanitize (O-C4) sebelum parse — server OAI riil kirim U+0000/U+0002
+// di tengah XML valid (audit G14: 16 jurnal).
+// Fallback http→https (C6-D): 8 dari 45 jurnal "server-side" = server sudah
+// hanya layani https — cek HANYA di halaman-1 & saat gagal (0 GET tambahan
+// bila http normal).
+// R1 dedupe: identifier sama di halaman berbeda = record terlewat bukan record
+// baru → dibuang (tulis ganda 3,6% di C1 — doc 46 §A.3); jurnal sehat tanpa
+// duplikat = keluaran IDENTIK (nol dampak).
+func fetchWindow(cfg StageConfig, rep *StageReport, oaiBase, from, until string) ([]OAIRecord, oaiStats, string, error) {
 	maxPages := cfg.MaxPages
 	if maxPages <= 0 {
 		maxPages = DefaultMaxPages
@@ -565,7 +613,7 @@ func fetchListRecords(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIR
 	var all []OAIRecord
 	var stats oaiStats
 	seen := make(map[string]bool)
-	next := oaiBase + "?verb=ListRecords&metadataPrefix=oai_dc"
+	next := oaiListURL(oaiBase, from, until)
 	for page := 0; page < maxPages; page++ {
 		body, st, _, err := getRetry(cfg, next, "")
 		rep.OAIGet++
@@ -574,7 +622,7 @@ func fetchListRecords(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIR
 		// terbukti jalan. Gagal tetap = jujur OAI mati (tanpa loop upgrade).
 		if page == 0 && (err != nil || st != 200) && strings.HasPrefix(oaiBase, "http://") {
 			oaiBase = "https://" + strings.TrimPrefix(oaiBase, "http://")
-			next = oaiBase + "?verb=ListRecords&metadataPrefix=oai_dc"
+			next = oaiListURL(oaiBase, from, until)
 			if cfg.Logf != nil {
 				cfg.Logf("[corpus] OAI http→https (http gagal status=%d err=%v): %s", st, err, oaiBase)
 			}
@@ -582,15 +630,15 @@ func fetchListRecords(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIR
 			rep.OAIGet++
 		}
 		if err != nil || st != 200 {
-			return nil, oaiStats{}, fmt.Errorf("GET %s status=%d err=%v", next, st, err)
+			return nil, oaiStats{}, oaiBase, fmt.Errorf("GET %s status=%d err=%v", next, st, err)
 		}
 		clean := string(sanitizeOAIBody(body))
 		p, perr := ParseListRecords(clean)
 		if perr != nil {
 			if OAIErrorIs(clean, "noRecordsMatch") {
-				return nil, oaiStats{}, errOAINoRecords
+				return nil, oaiStats{}, oaiBase, errOAINoRecords
 			}
-			return nil, oaiStats{}, perr
+			return nil, oaiStats{}, oaiBase, perr
 		}
 		for _, r := range p.Records {
 			if r.Identifier != "" {
@@ -608,11 +656,11 @@ func fetchListRecords(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIR
 		if p.Token == "" {
 			stats.Unique = len(all)
 			stats.Partial = stats.Total > 0 && int64(stats.Unique) < stats.Total
-			return all, stats, nil // halaman terakhir — normal
+			return all, stats, oaiBase, nil // halaman terakhir — normal
 		}
 		next = oaiBase + "?verb=ListRecords&resumptionToken=" + url.QueryEscape(p.Token)
 	}
-	return nil, oaiStats{}, fmt.Errorf("resumption > %d halaman (cap safety)", maxPages)
+	return nil, oaiStats{}, oaiBase, fmt.Errorf("resumption > %d halaman (cap safety)", maxPages)
 }
 
 // sanitizeOAIBody = buang karakter XML-illegal dari body OAI — O-C4 (audit

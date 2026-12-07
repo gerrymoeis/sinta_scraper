@@ -320,8 +320,11 @@ func TestFetchListRecordsDedupeStats(t *testing.T) {
 	if stats.Total != 5 || stats.Unique != 3 || stats.Dup != 1 || !stats.Partial {
 		t.Errorf("stats = %+v — mau Total=5 Unique=3 Dup=1 Partial=true", stats)
 	}
-	if rep.OAIGet != 2 {
-		t.Errorf("OAIGet = %d — mau 2 (dedupe tanpa GET tambahan)", rep.OAIGet)
+	// R3: defisit (3<5) memicu partisi → +1 GET window root (mock tanpa
+	// respons → abort jujur, stats utuh). Dedupe R1 sendiri tetap 0 GET
+	// tambahan (2 halaman identik tanpa R3).
+	if rep.OAIGet != 3 {
+		t.Errorf("OAIGet = %d — mau 3 (2 dedupe + 1 window root R3)", rep.OAIGet)
 	}
 }
 
