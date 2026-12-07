@@ -61,10 +61,11 @@ type StageConfig struct {
 	MaxPages       int     // cap halaman resumption OAI per jurnal (≤0 → DefaultMaxPages; flag -oai-max-pages)
 	JournalIDs     []int64 // scope eksplisit (flag -journal, smoke C6): kosong = semua; ID wajib ketemu semua
 	Client         PlainGetter
-	Solver         SolverGetter  // C3b-C: fallback 403/468 → tls-client + BrowserSolve — HANYA bila SolverMode
-	SolverMode     bool          // aktifkan jalur solver di getRetry (E7g: jalur normal TETAP GetPlain murni)
-	Workers        int           // Tahap 1 (5 Des 2026): pool worker PER JURNAL (≤0 → 1 = serial; flag -workers)
-	RetryDelay     time.Duration // jeda antar retry transien (0 = test)
+	Solver         SolverGetter    // C3b-C: fallback 403/468 → tls-client + BrowserSolve — HANYA bila SolverMode
+	SolverMode     bool            // aktifkan jalur solver di getRetry (E7g: jalur normal TETAP GetPlain murni)
+	Workers        int             // Tahap 1 (5 Des 2026): pool worker PER JURNAL (≤0 → 1 = serial; flag -workers)
+	RetryDelay     time.Duration   // jeda antar retry transien (0 = test)
+	OAIBackoffs    []time.Duration // R4: backoff retry halaman OAI (kosong → default {2s,5s,15s}; test inject 0)
 	CrossrefMailto string
 	Logf           func(format string, args ...any)
 	Now            time.Time // inject utk lisensi embargo (0 = time.Now — test deterministik)
@@ -613,22 +614,38 @@ func fetchWindow(cfg StageConfig, rep *StageReport, oaiBase, from, until string)
 	var all []OAIRecord
 	var stats oaiStats
 	seen := make(map[string]bool)
+	bo := oaiBackoffs(cfg)
 	next := oaiListURL(oaiBase, from, until)
 	for page := 0; page < maxPages; page++ {
-		body, st, _, err := getRetry(cfg, next, "")
-		rep.OAIGet++
-		// ── fallback https (C6-D riset 25 Okt): halaman-1 gagal + basis masih
-		// http → ulang sekali dgn https; selanjutnya token lanjut di scheme yg
-		// terbukti jalan. Gagal tetap = jujur OAI mati (tanpa loop upgrade).
-		if page == 0 && (err != nil || st != 200) && strings.HasPrefix(oaiBase, "http://") {
-			oaiBase = "https://" + strings.TrimPrefix(oaiBase, "http://")
-			next = oaiListURL(oaiBase, from, until)
-			if cfg.Logf != nil {
-				cfg.Logf("[corpus] OAI http→https (http gagal status=%d err=%v): %s", st, err, oaiBase)
+		var (
+			body  []byte
+			st    int
+			err   error
+			n, nn int
+		)
+		// ── R4 + fallback https (C6-D riset 25 Okt): halaman-1 basis http
+		// dicoba dgn backoff PERTAMA saja (perilaku lama persis: 1 retry) —
+		// gagal → upgrade https lalu backoff penuh R4 {2s,5s,15s}. Fase-1
+		// pendek: server http-mati tak membakar 22s percobaan sia-sia sebelum
+		// upgrade. Selanjutnya token lanjut di scheme yg terbukti jalan.
+		// Gagal tetap = jujur OAI mati (tanpa loop upgrade).
+		if page == 0 && strings.HasPrefix(oaiBase, "http://") {
+			body, st, _, nn, err = getRetryOAI(cfg, next, "", bo[:1])
+			n = nn
+			if err != nil || st != 200 {
+				oaiBase = "https://" + strings.TrimPrefix(oaiBase, "http://")
+				next = oaiListURL(oaiBase, from, until)
+				if cfg.Logf != nil {
+					cfg.Logf("[corpus] OAI http→https (http gagal status=%d err=%v): %s", st, err, oaiBase)
+				}
+				body, st, _, nn, err = getRetryOAI(cfg, next, "", bo)
+				n += nn
 			}
-			body, st, _, err = getRetry(cfg, next, "")
-			rep.OAIGet++
+		} else {
+			body, st, _, nn, err = getRetryOAI(cfg, next, "", bo)
+			n = nn
 		}
+		rep.OAIGet += n // per PERCOBAAN (jujur): retry menambah request → terhitung
 		if err != nil || st != 200 {
 			return nil, oaiStats{}, oaiBase, fmt.Errorf("GET %s status=%d err=%v", next, st, err)
 		}
@@ -832,6 +849,7 @@ func crossrefWorksURL(issn, mailto string) string {
 // tls-client → challenge → BrowserSolve chromedp → cf_clearance per-host;
 // halaman resumption berikutnya juga lewat sini — cookie cache membuatnya
 // murah tanpa solve ulang).
+// Dipakai crossref/landing/API-merge; HALAMAN OAI kini pakai getRetryOAI (R4).
 func getRetry(cfg StageConfig, rawURL, referer string) ([]byte, int, string, error) {
 	body, st, final, err := cfg.Client.GetPlain(rawURL, referer)
 	if err == nil && !transien(st) {
@@ -854,6 +872,51 @@ func getRetry(cfg StageConfig, rawURL, referer string) ([]byte, int, string, err
 		return body2, st2, final2, err2
 	}
 	return body2, st2, final2, nil
+}
+
+// oaiBackoffs = jeda antar percobaan halaman OAI (R4). Default pola
+// Client.backoffs garuda {2s,5s,15s} (approve user — doc 46 §6 R4); test
+// inject durasi 0 via cfg.OAIBackoffs (pola "0 = test" RetryDelay). RetryDelay
+// TIDAK dipakai di sini: retry OAI kini punya pagu & pola sendiri.
+func oaiBackoffs(cfg StageConfig) []time.Duration {
+	if len(cfg.OAIBackoffs) > 0 {
+		return cfg.OAIBackoffs
+	}
+	return []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second}
+}
+
+// getRetryOAI = R4 (doc 46 §6): retry lebih gigih HANYA utk halaman OAI
+// (ListRecords — halaman-1, rantai resumption, & window partisi R3 ikut).
+// Pola backoff {2s,5s,15s} = pola Client.backoffs garuda:
+//   - halaman SEHAT = tepat 1 GET (nol retry → nol tidur) — biaya identik;
+//   - percobaan tambahan TERJADI HANYA setelah kegagalan transien (status
+//     0/429/5xx) → laju normal & delay per-host (limiterFor di GetPlain)
+//     TAK berubah — etika politik laju tak dikorbotkan;
+//   - pagu = 1+len(backoffs) percobaan; habis → jawaban terakhir apa adanya
+//     (caller tetap menilai jujur err/st).
+//
+// Solver gate (403/468, E7g) identik getRetry — R4 tak menyentuh WAF.
+// Return attempts = jumlah GET NYATA (caller menambah OAIGet per percobaan —
+// biaya jujur: retry menambah request, jadi request-nya harus terhitung).
+func getRetryOAI(cfg StageConfig, rawURL, referer string, backoffs []time.Duration) ([]byte, int, string, int, error) {
+	var body []byte
+	var st int
+	var final string
+	var err error
+	for attempt := 0; ; attempt++ {
+		body, st, final, err = cfg.Client.GetPlain(rawURL, referer)
+		if err == nil && !transien(st) {
+			if b, s, e, hit := solverGet(cfg, rawURL, referer, st); hit {
+				return b, s, rawURL, attempt + 1, e
+			}
+			return body, st, final, attempt + 1, nil
+		}
+		if attempt >= len(backoffs) {
+			break // habis backoff → serahkan jawaban terakhir apa adanya
+		}
+		time.Sleep(backoffs[attempt])
+	}
+	return body, st, final, len(backoffs) + 1, nil
 }
 
 // solverGet = gerbang solver: hit=true hanya bila SolverMode + status WAF
