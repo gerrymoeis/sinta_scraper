@@ -1,6 +1,7 @@
 package corpus
 
 import (
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"sinta-scraper/internal/sinta"
@@ -228,7 +229,7 @@ func TestFetchListRecordsHTTPSUpgrade(t *testing.T) {
 	m.set(oaiJ1p2, oaiPage2J1, 200) // halaman 2 (sudah https) tanpa token → selesai
 
 	rep := &StageReport{}
-	recs, err := fetchListRecords(corpusCfg(m), rep, httpBase)
+	recs, _, err := fetchListRecords(corpusCfg(m), rep, httpBase)
 	if err != nil {
 		t.Fatalf("upgrade http→https harus sukses: %v", err)
 	}
@@ -258,7 +259,7 @@ func TestFetchListRecordsCap(t *testing.T) {
 	cfg.MaxPages = 2
 
 	rep := &StageReport{}
-	_, err := fetchListRecords(cfg, rep, "https://j1.test/index.php/j1/oai")
+	_, _, err := fetchListRecords(cfg, rep, "https://j1.test/index.php/j1/oai")
 	if err == nil || !strings.Contains(err.Error(), "resumption > 2 halaman") {
 		t.Fatalf("cap MaxPages=2 → err = %v — mau error cap '2'", err)
 	}
@@ -272,12 +273,112 @@ func TestFetchListRecordsCap(t *testing.T) {
 	m2.set(oaiJ1, kotor, 200)
 	m2.set(oaiJ1p2, oaiPage2J1, 200) // halaman 2 tanpa token → selesai
 	rep2 := &StageReport{}
-	recs, err := fetchListRecords(corpusCfg(m2), rep2, "https://j1.test/index.php/j1/oai")
+	recs, _, err := fetchListRecords(corpusCfg(m2), rep2, "https://j1.test/index.php/j1/oai")
 	if err != nil {
 		t.Fatalf("body dgn NUL harus sukses setelah sanitasi: %v", err)
 	}
 	if len(recs) != 5 { // 4 (page1: 3 + 1 deleted) + 1 (page2)
 		t.Errorf("record = %d — mau 5 (NUL tak membuang record)", len(recs))
+	}
+}
+
+// TestFetchListRecordsDedupeStats — R1 (doc 46 §A.3): halaman saling
+// tindih (bug resumption server) → identifier sama DIBUANG (bukan tulis
+// ganda); completeListSize terbaca; defisit → Partial=true. Halaman sehat
+// tanpa duplikat = keluaran identik versi lama (nol dampak).
+func TestFetchListRecordsDedupeStats(t *testing.T) {
+	rec := func(id, judul string) string {
+		return `<record><header><identifier>` + id + `</identifier></header>
+      <metadata><oai_dc:dc xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <dc:title>` + judul + `</dc:title><dc:date>2025-01-01</dc:date>
+        <dc:identifier>https://j1.test/a/` + id + `</dc:identifier>
+        <dc:source>Jurnal Gizi, Vol(12), Iss(1)</dc:source>
+      </oai_dc:dc></metadata></record>`
+	}
+	wrap := func(inner string) string {
+		return `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><ListRecords>` + inner + `</ListRecords></OAI-PMH>`
+	}
+	// Halaman 1: 2 record + token + total server 5.
+	p1 := wrap(rec("oai:j1.test:1", "Satu") + rec("oai:j1.test:2", "Dua") +
+		`<resumptionToken cursor="0" completeListSize="5">hal2</resumptionToken>`)
+	// Halaman 2: record :2 ULANG (tumpang-tindih) + :3 baru, tanpa token.
+	p2 := wrap(rec("oai:j1.test:2", "Dua") + rec("oai:j1.test:3", "Tiga"))
+
+	m := &mockGetter{}
+	m.set(oaiJ1, p1, 200)
+	m.set(oaiJ1p2, p2, 200)
+
+	rep := &StageReport{}
+	recs, stats, err := fetchListRecords(corpusCfg(m), rep, "https://j1.test/index.php/j1/oai")
+	if err != nil {
+		t.Fatalf("fetchListRecords: %v", err)
+	}
+	if len(recs) != 3 {
+		t.Errorf("record = %d — mau 3 (dup :2 dibuang)", len(recs))
+	}
+	if stats.Total != 5 || stats.Unique != 3 || stats.Dup != 1 || !stats.Partial {
+		t.Errorf("stats = %+v — mau Total=5 Unique=3 Dup=1 Partial=true", stats)
+	}
+	if rep.OAIGet != 2 {
+		t.Errorf("OAIGet = %d — mau 2 (dedupe tanpa GET tambahan)", rep.OAIGet)
+	}
+}
+
+// TestStageCorpusOAIKelengkapan — R1+R2 integrasi (doc 46 §6): total server
+// vs unik → counter + log LOUD; defisit TETAP VERIFIED=true (kontrak R2:
+// sinyal jujur, bukan kegagalan run — resume tak bisa memperbaiki server).
+func TestStageCorpusOAIKelengkapan(t *testing.T) {
+	// Halaman-1 dgn total server disuntik ke fixture sehat (unik 4+1=5).
+	sehat := strings.Replace(oaiPage1J1,
+		`<resumptionToken cursor="0">hal2</resumptionToken>`,
+		`<resumptionToken cursor="0" completeListSize="5">hal2</resumptionToken>`, 1)
+	// Varian defisit: server bilang 9, kenyataan unik 5 (pola probe j690).
+	defisit := strings.Replace(sehat, `completeListSize="5"`, `completeListSize="9"`, 1)
+
+	run := func(page1 string) (*StageReport, []string) {
+		t.Helper()
+		st := seedCorpusDB(t, false, false) // j1 + j4
+		m := corpusMock()
+		m.set(oaiJ1, page1, 200)
+		cfg := corpusCfg(m)
+		var logs []string
+		cfg.Logf = func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		}
+		rep, err := RunCorpusStage(st, cfg)
+		if err != nil {
+			t.Fatalf("RunCorpusStage: %v", err)
+		}
+		return rep, logs
+	}
+
+	rep, logs := run(sehat)
+	if rep.OAITotal != 5 || rep.OAIUnique != 5 || rep.OAIDup != 0 || rep.OAIPartial != 0 {
+		t.Errorf("sehat total/uniq/dup/partial = %d/%d/%d/%d — mau 5/5/0/0",
+			rep.OAITotal, rep.OAIUnique, rep.OAIDup, rep.OAIPartial)
+	}
+	if !rep.Verified || strings.Contains(rep.VerifyMsg, "oai_partial") {
+		t.Errorf("sehat Verified/msg = %v/%q — mau true tanpa catatan partial", rep.Verified, rep.VerifyMsg)
+	}
+
+	rep2, logs2 := run(defisit)
+	if rep2.OAITotal != 9 || rep2.OAIUnique != 5 || rep2.OAIPartial != 1 {
+		t.Errorf("defisit total/uniq/partial = %d/%d/%d — mau 9/5/1",
+			rep2.OAITotal, rep2.OAIUnique, rep2.OAIPartial)
+	}
+	if !rep2.Verified {
+		t.Errorf("defisit Verified = false (%q) — mau TRUE (R2: sinyal jujur, bukan kegagalan run)", rep2.VerifyMsg)
+	}
+	if !strings.Contains(rep2.VerifyMsg, "oai_partial 1") {
+		t.Errorf("VerifyMsg = %q — mau memuat 'oai_partial 1'", rep2.VerifyMsg)
+	}
+	joined := strings.Join(logs2, "\n")
+	if !strings.Contains(joined, "OAI PARTIAL") || !strings.Contains(joined, "server total=9") {
+		t.Errorf("log defisit harus LOUD 'OAI PARTIAL' + total=9:\n%s", joined)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "OAI kelengkapan OK") {
+		t.Error("log sehat harus mencatat 'OAI kelengkapan OK' (bukti sinyal terbaca)")
 	}
 }
 

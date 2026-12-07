@@ -56,7 +56,15 @@ type oaiEnvelope struct {
 				} `xml:"dc"`
 			} `xml:"metadata"`
 		} `xml:"record"`
-		Resumption string `xml:"resumptionToken"`
+		// R1 (doc 46 §6): token + atribut kelengkapan. Raw string + ParseInt
+		// lenient di ParseListRecords — server yg kirim angka rusak tak boleh
+		// menggagalkan parse yang hari ini sukses (sinyal pelengkap, bukan
+		// pemutus).
+		Resumption struct {
+			Token     string `xml:",chardata"`
+			TotalRaw  string `xml:"completeListSize,attr"`
+			CursorRaw string `xml:"cursor,attr"`
+		} `xml:"resumptionToken"`
 	} `xml:"ListRecords"`
 	Error struct {
 		Code  string `xml:"code,attr"`
@@ -64,18 +72,36 @@ type oaiEnvelope struct {
 	} `xml:"error"`
 }
 
-// ParseListRecords = record OAI + token lanjut ("" = halaman terakhir).
-// body dgn <error code="..."> → (nil, "", err) — caller pilih kebijakan
+// OAIPage = 1 halaman ListRecords + meta kelengkapan server (R1 — doc 46 §6).
+// Total = attr completeListSize (total record di sisi server utk query ini;
+// 0 = server tak mengirim → kelengkapan TAK BISA dinilai — jujur, bukan
+// dianggap penuh). Cursor = posisi halaman (diagnostik). Token = teks
+// resumptionToken ("" = halaman terakhir).
+type OAIPage struct {
+	Records []OAIRecord
+	Token   string
+	Total   int64
+	Cursor  int64
+}
+
+// ParseListRecords = halaman OAI penuh (record + token lanjut + kelengkapan).
+// body dgn <error code="..."> → (OAIPage{}, err) — caller pilih kebijakan
 // (noRecordsMatch = jurnal kosong utk scope, bukan kegagalan network).
-func ParseListRecords(body string) ([]OAIRecord, string, error) {
+func ParseListRecords(body string) (OAIPage, error) {
 	var env oaiEnvelope
 	if err := xml.Unmarshal([]byte(body), &env); err != nil {
-		return nil, "", fmt.Errorf("oai: body bukan XML valid: %w", err)
+		return OAIPage{}, fmt.Errorf("oai: body bukan XML valid: %w", err)
 	}
 	if env.Error.Code != "" {
-		return nil, "", fmt.Errorf("oai error %q: %s", env.Error.Code, strings.TrimSpace(env.Error.Value))
+		return OAIPage{}, fmt.Errorf("oai error %q: %s", env.Error.Code, strings.TrimSpace(env.Error.Value))
 	}
-	out := make([]OAIRecord, 0, len(env.ListRecords.Records))
+	page := OAIPage{
+		Records: make([]OAIRecord, 0, len(env.ListRecords.Records)),
+		Token:   env.ListRecords.Resumption.Token,
+	}
+	// ParseInt gagal (kosong/non-angka) → 0 (sinyal absen) — tanpa error.
+	page.Total, _ = strconv.ParseInt(strings.TrimSpace(env.ListRecords.Resumption.TotalRaw), 10, 64)
+	page.Cursor, _ = strconv.ParseInt(strings.TrimSpace(env.ListRecords.Resumption.CursorRaw), 10, 64)
 	for _, r := range env.ListRecords.Records {
 		dc := r.Metadata.DC
 		rec := OAIRecord{
@@ -97,13 +123,9 @@ func ParseListRecords(body string) ([]OAIRecord, string, error) {
 		if len(dc.Sources) > 0 {
 			rec.Source = dc.Sources[0]
 		}
-		if rec.Deleted {
-			out = append(out, rec) // header deleted — tanpa metadata; driver skip
-			continue
-		}
-		out = append(out, rec)
+		page.Records = append(page.Records, rec) // deleted ikut (driver skip)
 	}
-	return out, env.ListRecords.Resumption, nil
+	return page, nil
 }
 
 // OAIErrorIs = true bila body memuat error dgn kode tsb (mis noRecordsMatch).

@@ -521,6 +521,8 @@ func main() {
 			log.Printf("[RINGKASAN] corpus  : articles=%d oai_get=%d crossref_get=%d embargo=%d vol_miss=%d vol_fall=%d",
 				corpusRes.ArticlesWritten, corpusRes.OAIGet, corpusRes.CrossrefGET, corpusRes.EmbargoFound,
 				corpusRes.FlagVolMiss, corpusRes.FlagVolFall)
+			log.Printf("[RINGKASAN] corpus  : oai_total=%d oai_uniq=%d oai_dup=%d oai_partial=%d (R1 — doc 46: uniq<total = server kehilangan record)",
+				corpusRes.OAITotal, corpusRes.OAIUnique, corpusRes.OAIDup, corpusRes.OAIPartial)
 			log.Printf("[RINGKASAN] corpus  : verifikasi %s", corpusRes.VerifyMsg)
 		}
 		// ── Pass 2 otomatis (doc 43 §5.3: jalan bila pass 1 tuntas — 0 GET) ──

@@ -94,6 +94,15 @@ type StageReport struct {
 	FlagVolMiss     int // record ikut via flag vol_missing (audit scope)
 	FlagVolFall     int // jurnal fallback tahun (audit scope)
 
+	// R1+R2 (doc 46 §6) — ukur kelengkapan OAI per jurnal, akumulasi antar
+	// jurnal. Defisit = server OJS tumpang-tindih/kehilangan halaman (bukti
+	// probe j690: total=4482 unik=2763). Catatan: OAITotal hanya dari panggilan
+	// fetchListRecords SUKSES (jalur API-merge tak punya sinyal → nol, jujur).
+	OAITotal   int // Σ completeListSize server (0 = server tak memberi sinyal)
+	OAIUnique  int // Σ record unik diterima (dedupe identifier — pola seen jalur API)
+	OAIDup     int // Σ duplikat dibuang (halaman server saling tindih)
+	OAIPartial int // jurnal dgn unik < total server — kelengkapan TAK terbukti (R2)
+
 	Verified  bool
 	VerifyMsg string
 }
@@ -125,6 +134,10 @@ func (r *StageReport) merge(o *StageReport) {
 	r.EmbargoFound += o.EmbargoFound
 	r.FlagVolMiss += o.FlagVolMiss
 	r.FlagVolFall += o.FlagVolFall
+	r.OAITotal += o.OAITotal
+	r.OAIUnique += o.OAIUnique
+	r.OAIDup += o.OAIDup
+	r.OAIPartial += o.OAIPartial
 }
 
 // RunCorpusStage = orkestrator pass 1. Error hanya kegagalan fatal
@@ -336,11 +349,12 @@ func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageRepor
 	works := CrossrefWorks{Items: map[string]CrossrefItem{}}
 	origin := storage.ArticleSourceOAI // asal artikel: oai | crossref | doaj
 	var recs []OAIRecord
+	var oaiSt oaiStats // R1: ukur kelengkapan (nol bila OAI gagal — lihat fetchListRecords)
 	var oaiErr error
 	if oaiSkip {
 		oaiErr = errNoOAIURL // langsung masuk rantai API-merge di bawah
 	} else {
-		recs, oaiErr = fetchListRecords(cfg, rep, oaiBase)
+		recs, oaiSt, oaiErr = fetchListRecords(cfg, rep, oaiBase)
 	}
 	if oaiErr != nil {
 		if errors.Is(oaiErr, errOAINoRecords) {
@@ -366,10 +380,10 @@ func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageRepor
 				if cfg.Solver != nil && oaiBase != "" {
 					cfgS := cfg
 					cfgS.SolverMode = true // 403/468 → Solver.Get di getRetry
-					recsS, serr := fetchListRecords(cfgS, rep, oaiBase)
+					recsS, stS, serr := fetchListRecords(cfgS, rep, oaiBase)
 					switch {
 					case serr == nil && len(recsS) > 0:
-						recs, oaiErr = recsS, nil
+						recs, oaiErr, oaiSt = recsS, nil, stS
 						rep.SolverOK++
 						logf("[corpus] j%d %q: API+landing kosong → SOLVER chromedp: OAI OK — %d record (primer)",
 							t.ID, t.Name, len(recs))
@@ -398,6 +412,25 @@ func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageRepor
 			recs, works, origin = apiRecs, apiWorks, apiSrc
 			logf("[corpus] j%d %q: OAI gagal (%v) → API-merge %s: %d record (primer)",
 				t.ID, t.Name, oaiErr, origin, len(recs))
+		}
+	}
+	// ── R1+R2 (doc 46 §6): kelengkapan OAI — total server vs unik diterima ──
+	// HANYA saat OAI sukses (jalur API-merge/skip = oaiSt nol — tak ada sinyal
+	// completeListSize di luar OAI, jujur). Defisit = bug resumption server
+	// (bukti probe j690) → dicatat LOUD tapi TIDAK memblokir verify: perbaikan
+	// = R3 partisi from/until, bukan resume (resume melewati jurnal complete).
+	if oaiErr == nil {
+		rep.OAITotal += int(oaiSt.Total)
+		rep.OAIUnique += oaiSt.Unique
+		rep.OAIDup += oaiSt.Dup
+		switch {
+		case oaiSt.Partial:
+			rep.OAIPartial++
+			logf("[corpus] j%d %q: OAI PARTIAL — server total=%d, unik diterima=%d (kurang %d; dup %d dibuang) — kelengkapan TAK terbukti (server kehilangan record)",
+				t.ID, t.Name, oaiSt.Total, oaiSt.Unique, int(oaiSt.Total)-oaiSt.Unique, oaiSt.Dup)
+		case oaiSt.Total > 0 || oaiSt.Dup > 0:
+			logf("[corpus] j%d %q: OAI kelengkapan OK — server total=%d, unik=%d (dup %d dibuang)",
+				t.ID, t.Name, oaiSt.Total, oaiSt.Unique, oaiSt.Dup)
 		}
 	}
 	if len(recs) == 0 {
@@ -500,20 +533,38 @@ func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageRepor
 	return nil
 }
 
+// oaiStats = hasil ukur kelengkapan SATU panggilan fetchListRecords yang
+// SUKSES (R1 — doc 46 §6). Total = completeListSize terbesar antar halaman
+// (server mengulang angka sama; 0 = server tak kirim → Total>0 tak bisa
+// dinilai → Partial=false karena defisit tak terbukti, bukan dianggap penuh).
+type oaiStats struct {
+	Total   int64
+	Unique  int  // record unik (dedupe identifier) — pola seen apimerge.go:424
+	Dup     int  // duplikat dibuang (halaman saling tindih — bug resumption server)
+	Partial bool // Unique < Total → kelengkapan TAK terbukti (R2)
+}
+
 // fetchListRecords = loop ListRecords?metadataPrefix=oai_dc + resumptionToken
 // (cap cfg.MaxPages / DefaultMaxPages). Return semua record (termasuk deleted —
-// FilterLatestVolume yang buang). OAI mati/parse-err = error bernama (caller
-// kategori OAIMatik). Body disanitize (O-C4) sebelum parse — server OAI riil
+// FilterLatestVolume yang buang) + oaiStats (R1). OAI mati/parse-err = error
+// bernama (caller kategori OAIMatik) TANPA stats (defisit gagal-total ≠
+// defisit server — jangan tercampur).
+// Body disanitize (O-C4) sebelum parse — server OAI riil
 // kirim U+0000/U+0002 di tengah XML valid (audit G14: 16 jurnal).
 // Fallback http→https (C6-D): 8 dari 45 jurnal "server-side" = server sudah
 // hanya layani https (http ditutup/404/5xx) — cek HANYA di halaman-1 & saat
 // gagal (0 GET tambahan bila http normal).
-func fetchListRecords(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIRecord, error) {
+// R1 dedupe: identifier sama di halaman berbeda = record terlewat bukan
+// record baru → dibuang (tulis ganda 3,6% di C1 — doc 46 §A.3); jurnal sehat
+// tanpa duplikat = keluaran IDENTIK (nol dampak).
+func fetchListRecords(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIRecord, oaiStats, error) {
 	maxPages := cfg.MaxPages
 	if maxPages <= 0 {
 		maxPages = DefaultMaxPages
 	}
 	var all []OAIRecord
+	var stats oaiStats
+	seen := make(map[string]bool)
 	next := oaiBase + "?verb=ListRecords&metadataPrefix=oai_dc"
 	for page := 0; page < maxPages; page++ {
 		body, st, _, err := getRetry(cfg, next, "")
@@ -531,23 +582,37 @@ func fetchListRecords(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIR
 			rep.OAIGet++
 		}
 		if err != nil || st != 200 {
-			return nil, fmt.Errorf("GET %s status=%d err=%v", next, st, err)
+			return nil, oaiStats{}, fmt.Errorf("GET %s status=%d err=%v", next, st, err)
 		}
 		clean := string(sanitizeOAIBody(body))
-		recs, token, perr := ParseListRecords(clean)
+		p, perr := ParseListRecords(clean)
 		if perr != nil {
 			if OAIErrorIs(clean, "noRecordsMatch") {
-				return nil, errOAINoRecords
+				return nil, oaiStats{}, errOAINoRecords
 			}
-			return nil, perr
+			return nil, oaiStats{}, perr
 		}
-		all = append(all, recs...)
-		if token == "" {
-			return all, nil // halaman terakhir — normal
+		for _, r := range p.Records {
+			if r.Identifier != "" {
+				if seen[r.Identifier] {
+					stats.Dup++ // halaman tumpang-tindih (bug resumption server)
+					continue
+				}
+				seen[r.Identifier] = true
+			}
+			all = append(all, r) // identifier kosong = tak bisa di-dedupe (tetap ikut)
 		}
-		next = oaiBase + "?verb=ListRecords&resumptionToken=" + url.QueryEscape(token)
+		if p.Total > stats.Total {
+			stats.Total = p.Total
+		}
+		if p.Token == "" {
+			stats.Unique = len(all)
+			stats.Partial = stats.Total > 0 && int64(stats.Unique) < stats.Total
+			return all, stats, nil // halaman terakhir — normal
+		}
+		next = oaiBase + "?verb=ListRecords&resumptionToken=" + url.QueryEscape(p.Token)
 	}
-	return nil, fmt.Errorf("resumption > %d halaman (cap safety)", maxPages)
+	return nil, oaiStats{}, fmt.Errorf("resumption > %d halaman (cap safety)", maxPages)
 }
 
 // sanitizeOAIBody = buang karakter XML-illegal dari body OAI — O-C4 (audit
@@ -779,6 +844,14 @@ func stageVerify(rep *StageReport, logf func(string, ...any)) {
 		rep.VerifyMsg = fmt.Sprintf("done %d/%d | skip %d | oai_empty %d | no_articles %d | no_issn %d | articles %d | oai_get %d | crossref_get %d",
 			rep.Processed, rep.Target, rep.Skip, rep.OAIEmpty, rep.NoArticles,
 			rep.NoISSN, rep.ArticlesWritten, rep.OAIGet, rep.CrossrefGET)
+		// R2: defisit server (unik < completeListSize) = INFO jujur, BUKAN
+		// masalah verify — resume tak bisa memperbaikinya (jurnal complete
+		// di-skip) → gagal verify = exit 1 permanen tanpa jalan keluar.
+		// Sinyalnya tetap LOUD di sini + log OAI PARTIAL + [RINGKASAN].
+		if rep.OAIPartial > 0 {
+			rep.VerifyMsg += fmt.Sprintf(" | oai_partial %d (server kehilangan record — bukan kegagalan run)",
+				rep.OAIPartial)
+		}
 	} else {
 		rep.Verified = false
 		rep.VerifyMsg = fmt.Sprintf("%d masalah: %v", len(masalah), masalah)

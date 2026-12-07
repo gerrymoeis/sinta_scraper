@@ -52,7 +52,7 @@ const listRecordsXML = `<?xml version="1.0" encoding="UTF-8"?>
     <record>
       <header status="deleted"><identifier>oai:jurnalku.test:90</identifier></header>
     </record>
-    <resumptionToken cursor="0">token-b8f2</resumptionToken>
+    <resumptionToken cursor="0" completeListSize="17">token-b8f2</resumptionToken>
   </ListRecords>
 </OAI-PMH>`
 
@@ -63,15 +63,20 @@ const noRecordsXML = `<?xml version="1.0" encoding="UTF-8"?>
 </OAI-PMH>`
 
 // TestParseListRecords — multi-element (subject/description/identifier/
-// language/creator) + resumption token + header deleted.
+// language/creator) + resumption token + header deleted + R1 (doc 46 §6):
+// atribut completeListSize/cursor terbaca; angka rusak = 0 tanpa gagal parse.
 func TestParseListRecords(t *testing.T) {
-	recs, token, err := ParseListRecords(listRecordsXML)
+	page, err := ParseListRecords(listRecordsXML)
 	if err != nil {
 		t.Fatalf("ParseListRecords: %v", err)
 	}
-	if token != "token-b8f2" {
-		t.Errorf("resumption = %q — mau token-b8f2", token)
+	if page.Token != "token-b8f2" {
+		t.Errorf("resumption = %q — mau token-b8f2", page.Token)
 	}
+	if page.Total != 17 || page.Cursor != 0 {
+		t.Errorf("total/cursor = %d/%d — mau 17/0 (completeListSize & cursor terbaca)", page.Total, page.Cursor)
+	}
+	recs := page.Records
 	if len(recs) != 3 {
 		t.Fatalf("records = %d — mau 3 (termasuk deleted)", len(recs))
 	}
@@ -93,11 +98,22 @@ func TestParseListRecords(t *testing.T) {
 		t.Error("record ke-3 status deleted harusnya ditandai")
 	}
 	// noRecordsMatch → error bernama.
-	if _, _, err := ParseListRecords(noRecordsXML); err == nil || !strings.Contains(err.Error(), "noRecordsMatch") {
+	if _, err := ParseListRecords(noRecordsXML); err == nil || !strings.Contains(err.Error(), "noRecordsMatch") {
 		t.Errorf("noRecordsMatch harus error bernama, got %v", err)
 	}
 	if !OAIErrorIs(noRecordsXML, "noRecordsMatch") {
 		t.Error("OAIErrorIs(noRecordsMatch) = false — mau true")
+	}
+	// R1 guard: completeListSize bukan angka (server nakal) → Total=0, parse
+	// record TETAP sukses — sinyal pelengkap tak boleh jadi mode gagal baru.
+	rusak := strings.Replace(listRecordsXML, `completeListSize="17"`, `completeListSize="many"`, 1)
+	p, err := ParseListRecords(rusak)
+	if err != nil {
+		t.Fatalf("angka rusak tak boleh gagal parse: %v", err)
+	}
+	if p.Total != 0 || p.Token != "token-b8f2" || len(p.Records) != 3 {
+		t.Errorf("total/token/records = %d/%q/%d — mau 0/token-b8f2/3 (angka rusak → sinyal absen)",
+			p.Total, p.Token, len(p.Records))
 	}
 }
 
