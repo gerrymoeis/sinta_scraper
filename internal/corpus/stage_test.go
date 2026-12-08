@@ -339,7 +339,7 @@ func TestStageCorpusOAIKelengkapan(t *testing.T) {
 	// Varian defisit: server bilang 9, kenyataan unik 5 (pola probe j690).
 	defisit := strings.Replace(sehat, `completeListSize="5"`, `completeListSize="9"`, 1)
 
-	run := func(page1 string) (*StageReport, []string) {
+	run := func(page1 string) (*StageReport, []string, *storage.Store) {
 		t.Helper()
 		st := seedCorpusDB(t, false, false) // j1 + j4
 		m := corpusMock()
@@ -353,10 +353,10 @@ func TestStageCorpusOAIKelengkapan(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunCorpusStage: %v", err)
 		}
-		return rep, logs
+		return rep, logs, st
 	}
 
-	rep, logs := run(sehat)
+	rep, logs, stSehat := run(sehat)
 	if rep.OAITotal != 5 || rep.OAIUnique != 5 || rep.OAIDup != 0 || rep.OAIPartial != 0 {
 		t.Errorf("sehat total/uniq/dup/partial = %d/%d/%d/%d — mau 5/5/0/0",
 			rep.OAITotal, rep.OAIUnique, rep.OAIDup, rep.OAIPartial)
@@ -365,7 +365,7 @@ func TestStageCorpusOAIKelengkapan(t *testing.T) {
 		t.Errorf("sehat Verified/msg = %v/%q — mau true tanpa catatan partial", rep.Verified, rep.VerifyMsg)
 	}
 
-	rep2, logs2 := run(defisit)
+	rep2, logs2, stDef := run(defisit)
 	if rep2.OAITotal != 9 || rep2.OAIUnique != 5 || rep2.OAIPartial != 1 {
 		t.Errorf("defisit total/uniq/partial = %d/%d/%d — mau 9/5/1",
 			rep2.OAITotal, rep2.OAIUnique, rep2.OAIPartial)
@@ -383,6 +383,28 @@ func TestStageCorpusOAIKelengkapan(t *testing.T) {
 	if !strings.Contains(strings.Join(logs, "\n"), "OAI kelengkapan OK") {
 		t.Error("log sehat harus mencatat 'OAI kelengkapan OK' (bukti sinyal terbaca)")
 	}
+
+	// ── Kolom DB journals.oai_partial (doc 46, approve user): tulis saat
+	// OAI sukses — sehat/j4 (noRecordsMatch Total=0) = 0 terukur; defisit = 1.
+	cek := func(st *storage.Store, want map[int64][2]bool, label string) {
+		t.Helper()
+		ts, err := st.CorpusTargets([]int{1})
+		if err != nil {
+			t.Fatalf("CorpusTargets(%s): %v", label, err)
+		}
+		for _, x := range ts {
+			w, ok := want[x.ID]
+			if !ok {
+				continue
+			}
+			if x.OAIMeasured != w[0] || x.OAIPartial != w[1] {
+				t.Errorf("%s j%d (measured,partial) = %v/%v — mau %v/%v",
+					label, x.ID, x.OAIMeasured, x.OAIPartial, w[0], w[1])
+			}
+		}
+	}
+	cek(stSehat, map[int64][2]bool{1: {true, false}, 4: {true, false}}, "sehat")
+	cek(stDef, map[int64][2]bool{1: {true, true}, 4: {true, false}}, "defisit")
 }
 
 // TestStageCorpusHappyPath — j1 OAI resumable 2 halaman + merge crossref ·

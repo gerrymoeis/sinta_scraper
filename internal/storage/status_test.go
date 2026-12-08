@@ -151,6 +151,22 @@ func TestStatusReport(t *testing.T) {
 	if rep.CorpusComplete != 1 || rep.CorpusTarget != 2 {
 		t.Errorf("corpus = %d/%d — mau 1/2", rep.CorpusComplete, rep.CorpusTarget)
 	}
+	// Kolom journals.oai_partial (doc 46): awal semua NULL → 0 terukur.
+	if rep.CorpusOAIMeasured != 0 || rep.CorpusOAIPartial != 0 {
+		t.Errorf("oai (terukur,partial) = %d/%d — mau 0/0 (belum pernah ditulis)", rep.CorpusOAIMeasured, rep.CorpusOAIPartial)
+	}
+	// Setelah satu jurnal diukur defisit → terukur=1, partial=1.
+	if err := st.SetOAIPartial(1, true); err != nil {
+		t.Fatalf("SetOAIPartial: %v", err)
+	}
+	rep2, err := st.StatusReport([]int{1}, "rank-1")
+	if err != nil {
+		t.Fatalf("StatusReport ke-2: %v", err)
+	}
+	if rep2.CorpusOAIMeasured != 1 || rep2.CorpusOAIPartial != 1 {
+		t.Errorf("oai (terukur,partial) = %d/%d — mau 1/1 setelah SetOAIPartial(1,true)",
+			rep2.CorpusOAIMeasured, rep2.CorpusOAIPartial)
+	}
 	if rep.Run == nil || rep.Run.Status != "running" {
 		t.Errorf("Run = %+v — mau baris running dari seed", rep.Run)
 	}

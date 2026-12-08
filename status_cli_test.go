@@ -78,6 +78,7 @@ func TestFormatStatus(t *testing.T) {
 		OjsResolved: 1, OjsTarget: 2,
 		VolComplete: 1, VolTarget: 2,
 		CorpusComplete: 1, CorpusTarget: 2,
+		CorpusOAIMeasured: 2, CorpusOAIPartial: 1,
 		Run: &storage.RunState{
 			Status: "running", RunID: "runX", Stages: "all",
 			Rank: "1", StartedAt: "2026-12-03T07:07:03Z",
@@ -93,6 +94,7 @@ func TestFormatStatus(t *testing.T) {
 		"view 1/2",
 		"resolved 1/2",
 		"complete 1/2",
+		"partial 1/2",
 		"RESUME",
 	} {
 		if !strings.Contains(out, want) {

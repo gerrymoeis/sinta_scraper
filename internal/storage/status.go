@@ -42,19 +42,21 @@ type RunState struct {
 
 // StatusReport = ringkasan progres per stage utk flag -status (0 GET).
 type StatusReport struct {
-	Journals         int // harvest target scope rank
-	SintaPages       int // halaman checkpoint sinta (runKey)
-	GarudaMatched    int // match_status terisi (keputusan jujur)
-	GarudaTarget     int // = Journals — tiap jurnal wajib keputusan
-	GarudaViewDone   int // flag VIEW_DONE
-	GarudaViewTarget int // matched dgn garuda_id
-	OjsResolved      int // flag SOURCE_RESOLVED
-	OjsTarget        int
-	VolComplete      int // journal_volume_stats is_complete=1
-	VolTarget        int
-	CorpusComplete   int // articles is_complete=1
-	CorpusTarget     int
-	Run              *RunState // nil = db lama tanpa penanda
+	Journals          int // harvest target scope rank
+	SintaPages        int // halaman checkpoint sinta (runKey)
+	GarudaMatched     int // match_status terisi (keputusan jujur)
+	GarudaTarget      int // = Journals — tiap jurnal wajib keputusan
+	GarudaViewDone    int // flag VIEW_DONE
+	GarudaViewTarget  int // matched dgn garuda_id
+	OjsResolved       int // flag SOURCE_RESOLVED
+	OjsTarget         int
+	VolComplete       int // journal_volume_stats is_complete=1
+	VolTarget         int
+	CorpusComplete    int // articles is_complete=1
+	CorpusTarget      int
+	CorpusOAIMeasured int       // journals.oai_partial IS NOT NULL (OAI terjangkau + sinyal total/noRecordsMatch)
+	CorpusOAIPartial  int       // oai_partial=1 (defisit terbukti — sinyal R1/R2/R3)
+	Run               *RunState // nil = db lama tanpa penanda
 }
 
 // OpenRO membuka db HANYA utk baca (flag -status): mode=ro tanpa pragmas
@@ -210,6 +212,12 @@ func (s *Store) StatusReport(ranks []int, runKey string) (*StatusReport, error) 
 	for _, c := range corpus {
 		if c.Complete {
 			rep.CorpusComplete++
+		}
+		if c.OAIMeasured {
+			rep.CorpusOAIMeasured++
+			if c.OAIPartial {
+				rep.CorpusOAIPartial++
+			}
 		}
 	}
 

@@ -361,6 +361,12 @@ func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageRepor
 		if errors.Is(oaiErr, errOAINoRecords) {
 			rep.OAIEmpty++
 			logf("[corpus] j%d %q: OAI 0 record (noRecordsMatch — jurnal tanpa artikel terbit)", t.ID, t.Name)
+			// noRecordsMatch = server MENJAWAB EKSPLISIT 0 record → terbukti
+			// tak ada defisit → kolom oai_partial = 0 (doc 46; NULL dipakai
+			// murni utk "tak terukur").
+			if err := store.SetOAIPartial(t.ID, false); err != nil {
+				return fmt.Errorf("j%d: tulis oai_partial: %w", t.ID, err)
+			}
 			return nil
 		}
 		// ── C3b opsi A (approve 27 Okt 2026): API-merge sbg PRIMER ──
@@ -391,6 +397,9 @@ func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageRepor
 					case errors.Is(serr, errOAINoRecords):
 						rep.OAIEmpty++
 						logf("[corpus] j%d %q: solver OK tapi OAI 0 record (noRecordsMatch — jurnal kosong)", t.ID, t.Name)
+						if err := store.SetOAIPartial(t.ID, false); err != nil {
+							return fmt.Errorf("j%d: tulis oai_partial: %w", t.ID, err)
+						}
 						return nil
 					default:
 						logf("[corpus] j%d %q: solver chromedp ikut gagal (%v)", t.ID, t.Name, serr)
@@ -432,6 +441,16 @@ func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageRepor
 		case oaiSt.Total > 0 || oaiSt.Dup > 0:
 			logf("[corpus] j%d %q: OAI kelengkapan OK — server total=%d, unik=%d (dup %d dibuang)",
 				t.ID, t.Name, oaiSt.Total, oaiSt.Unique, oaiSt.Dup)
+		}
+		// Tulis kolom journals.oai_partial (doc 46) HANYA bila server
+		// mengirim completeListSize (Total>0 = bukti total → 0 lengkap /
+		// 1 defisit). Tanpa sinyal total = TAK bisa membuktikan kelengkapan
+		// → biarkan NULL (jujur: tak terukur). Gagal tulis = gagal jujur
+		// (jangan lanjut dgn sinyal hilang).
+		if oaiSt.Total > 0 {
+			if err := store.SetOAIPartial(t.ID, oaiSt.Partial); err != nil {
+				return fmt.Errorf("j%d: tulis oai_partial: %w", t.ID, err)
+			}
 		}
 	}
 	if len(recs) == 0 {

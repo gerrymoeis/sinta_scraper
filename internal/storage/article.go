@@ -275,6 +275,11 @@ type CorpusTarget struct {
 	Canonical string // source_profile.canonical_url — fallback OAI (+"/oai"); G17b: kosong → COALESCE ke journals.ojs_url (URL resmi dari stage sinta)
 	OAIResmi  string // journal_enrichment.garuda_oai_url — URL OAI RESMI Garuda (prioritas E5; 252 terisi; "" = fallback canonical)
 	Complete  bool   // resume: ada baris articles is_complete=1
+	// Kolom journals.oai_partial (doc 46): OAIMeasured = pernah diukur (bukan
+	// NULL); OAIPartial = defisit server (1). Jalur API-merge/gagal/tanpa
+	// sinyal total = NULL → Measured=false (jujur: tak ada bukti total).
+	OAIMeasured bool
+	OAIPartial  bool
 }
 
 // CorpusTargets = jurnal scope -rank utk driver corpus, urut id. Termasuk
@@ -287,7 +292,8 @@ func (s *Store) CorpusTargets(ranks []int) ([]CorpusTarget, error) {
 		       COALESCE(e.garuda_oai_url, ''),
 		       CASE WHEN EXISTS (SELECT 1 FROM articles a
 		                         WHERE a.journal_id = j.id AND a.is_complete = 1)
-		            THEN 1 ELSE 0 END
+		            THEN 1 ELSE 0 END,
+		       j.oai_partial
 		FROM journals j
 		LEFT JOIN journal_source_profile sp ON sp.journal_id = j.id
 		LEFT JOIN journal_enrichment e ON e.journal_id = j.id`+where+`
@@ -300,13 +306,33 @@ func (s *Store) CorpusTargets(ranks []int) ([]CorpusTarget, error) {
 	for rows.Next() {
 		var t CorpusTarget
 		var comp int
-		if err := rows.Scan(&t.ID, &t.Name, &t.ISSN, &t.EISSN, &t.Canonical, &t.OAIResmi, &comp); err != nil {
+		var op sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.Name, &t.ISSN, &t.EISSN, &t.Canonical, &t.OAIResmi, &comp, &op); err != nil {
 			return nil, err
 		}
 		t.Complete = comp == 1
+		t.OAIMeasured = op.Valid
+		t.OAIPartial = op.Valid && op.Int64 == 1
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// SetOAIPartial menulis sinyal kelengkapan OAI per jurnal (doc 46 §6):
+// partial=true → 1 (defisit terbukti), false → 0 (terbukti tak ada defisit).
+// Dipanggil HANYA saat OAI terjangkau: sukses ListRecords dgn completeListSize
+// ATAU noRecordsMatch (server menjawab eksplisit). Jalur API-merge/gagal/
+// tanpa sinyal total MEMBIARKAN NULL (tak terukur — jujur). Idempoten: run
+// berikut menimpa nilai.
+func (s *Store) SetOAIPartial(id int64, partial bool) error {
+	v := 0
+	if partial {
+		v = 1
+	}
+	if _, err := s.db.Exec(`UPDATE journals SET oai_partial = ? WHERE id = ?`, v, id); err != nil {
+		return fmt.Errorf("set oai_partial j%d: %w", id, err)
+	}
+	return nil
 }
 
 func (s *Store) articleJournalIDs() ([]int64, error) {

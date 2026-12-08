@@ -94,6 +94,8 @@ func formatStatus(path, source string, rep *storage.StatusReport) string {
 	fmt.Fprintf(&b, "ojs       = resolved %d/%d\n", rep.OjsResolved, rep.OjsTarget)
 	fmt.Fprintf(&b, "volume    = complete %d/%d\n", rep.VolComplete, rep.VolTarget)
 	fmt.Fprintf(&b, "corpus    = complete %d/%d\n", rep.CorpusComplete, rep.CorpusTarget)
+	fmt.Fprintf(&b, "oai       = partial %d/%d terukur (defisit record — kolom journals.oai_partial; NULL=tak diukur)\n",
+		rep.CorpusOAIPartial, rep.CorpusOAIMeasured)
 
 	var saran string
 	switch {

@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS journals (
 	h5_index INTEGER,
 	citations_last_5_years INTEGER,
 	citations_total INTEGER,
+	oai_partial INTEGER, -- doc 46 (approve user): NULL=tak diukur (OAI gagal/tanpa sinyal total), 0=terbukti lengkap/noRecordsMatch, 1=defisit record (R1/R2/R3)
 	source_page INTEGER NOT NULL,
 	ojs_status TEXT NOT NULL DEFAULT 'pending', -- pending|done|error|skip
 	ojs_error TEXT,
@@ -314,6 +315,14 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("gagal migrasi kolom C7 (oa_status/license_type): %w", err)
 	}
 
+	// Kolom oai_partial (doc 46 §6 — approve user 7 Des): sinyal kelengkapan
+	// OAI per jurnal di `journals`. db kerja lama (C1 dll) di-ALTER idempoten;
+	// db baru sudah punya lewat CREATE TABLE.
+	if err := addOAIPartialColumn(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("gagal migrasi kolom oai_partial: %w", err)
+	}
+
 	return &Store{db: db}, nil
 }
 
@@ -337,6 +346,30 @@ func addC7AttrColumns(db *sql.DB) error {
 				return fmt.Errorf("ALTER articles.%s: %w", kolom, err)
 			}
 		}
+	}
+	return nil
+}
+
+// addOAIPartialColumn menambah journals.oai_partial bila belum ada (migrasi
+// ALTER idempoten — pola addC7AttrColumns; doc 46 §6 approve user).
+// Semantik 3 nilai (jujur, #1 Validitas):
+//   - NULL = tak terukur: OAI gagal / jalur API-merge / sukses TANPA sinyal
+//     completeListSize (tak bisa membuktikan total → jangan klaim lengkap);
+//   - 0 = terbukti TAK ada defisit: kelengkapan OK ATAU noRecordsMatch
+//     (server menjawab eksplisit 0 record);
+//   - 1 = terbukti DEFISIT: unik < total server (sinyal R1/R2; R3 memperbaiki).
+func addOAIPartialColumn(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM pragma_table_info('journals') WHERE name = 'oai_partial'`,
+	).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	if _, err := db.Exec(`ALTER TABLE journals ADD COLUMN oai_partial INTEGER`); err != nil {
+		return fmt.Errorf("ALTER journals.oai_partial: %w", err)
 	}
 	return nil
 }
