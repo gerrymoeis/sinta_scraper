@@ -455,3 +455,25 @@ func TestPartDiagKombinasi(t *testing.T) {
 		t.Errorf("usage win/get = %d/%d — mau 0/3", d.win, d.get)
 	}
 }
+
+// ==== F2 (doc 46 §7): pagu GET 96→192 — kontrak default berbasis bukti ====
+
+// TestPartDefaultCapsF2 — penjaga keputusan pagu DEFAULT partisi:
+//   - partMaxGet 192 (DINAIKKAN dari 96): bukti smoke F1 9 Des (22 jurnal
+//     defisit C2) — 12 dari 18 partial mentok PAGU GET, nol mentok window;
+//   - partMaxWindow 64 TAK disentuh: bukti — window maks terpakai cuma 37/64
+//     (naikkan tanpa bukti = spekulasi, langgar skala #1);
+//   - partMaxDepth 20 TAK disentuh: nol jurnal mentok depth di smoke F1.
+//
+// Kembalikan nilai lama / naikkan window tanpa bukti baru → GATE merah.
+func TestPartDefaultCapsF2(t *testing.T) {
+	if partMaxGet != 192 {
+		t.Errorf("partMaxGet = %d — kontrak F2: 192 (bukti smoke F1: 12/18 partial mentok pagu GET 96; window maks terpakai 37/64)", partMaxGet)
+	}
+	if partMaxWindow != 64 {
+		t.Errorf("partMaxWindow = %d — kontrak F2: 64 TAK disentuh (nol jurnal mentok window di smoke F1)", partMaxWindow)
+	}
+	if partMaxDepth != 20 {
+		t.Errorf("partMaxDepth = %d — kontrak F2: 20 TAK disentuh (nol jurnal mentok depth di smoke F1)", partMaxDepth)
+	}
+}

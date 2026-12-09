@@ -54,16 +54,21 @@ const (
 // pernah menulis). Nilai default = keputusan desain R3 (biaya terkendali).
 var (
 	// partMaxWindow = pagu window partisi per jurnal (belah 2 sampai kedalaman
-	// 6 = 127 window melebihi pagu → pagu pengendali utama).
+	// 6 = 127 window melebihi pagu). TAK dinaikkan F2: bukti smoke F1 9 Des —
+	// window maks terpakai cuma 37/64 (nol jurnal mentok window).
 	partMaxWindow = 64
 	// partMaxDepth = pagu kedalaman belah (jaring pengaman urutan: rantai
-	// kiri-tunggal 2×depth window < partMaxWindow pada depth 20).
+	// kiri-tunggal 2×depth window < partMaxWindow pada depth 20). TAK
+	// dinaikkan F2: nol jurnal mentok depth di smoke F1.
 	partMaxDepth = 20
 	// partMaxGet = pagu GET partisi per jurnal — menahan kasus server yang
-	// TAK memfilter from/until (window identik terus → 64 window × rantai
-	// penuh = pemborosan). Jurnal normal: root+2 anak ≈ 3-7 window ≈ puluhan
-	// GET jauh di bawah pagu ini.
-	partMaxGet = 96
+	// TAK memfilter from/until (window identik terus → pemborosan dibatasi).
+	// F2 (96→192, bukti smoke F1 9 Des): 12 dari 18 partial mentok pagu GET
+	// 96 dengan window masih 5–37/64 → GET = satu-satunya pagu yang mengikat;
+	// jurnal normal root+2 anak ≈ 3-7 window ≈ puluhan GET tetap jauh di
+	// bawah pagu ini (yang bayar hanya jurnal defisit yang partition-nya
+	// belum selesai, maks +96 GET/jurnal).
+	partMaxGet = 192
 )
 
 // oaiListURL = URL halaman-1 ListRecords. from/until hanya bila diisi →
