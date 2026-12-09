@@ -30,7 +30,7 @@ func main() {
 	rank := flag.String("rank", "1", "filter SINTA: 1-6 | rentang A-B (mis. 1-3) | daftar (mis. 1,5 — di PowerShell WAJIB kutip: -rank \"1,5\") | all")
 	year := flag.String("year", "latest", "filter tahun issue OJS: latest | tahun (2024) | all")
 	latestVol := flag.String("latest-vol", "1", "jumlah volume terbaru dari cakupan -year: angka (1) | all")
-	volN := flag.Int("vol-n", 1, "scope stage corpus: jumlah volume TERAKHIR per jurnal (1 = terbaru, 2 = dua volume terakhir, dst) — doc 43 §5.1")
+	volN := flag.Int("vol-n", 1, "scope stage corpus: volume terakhir ke-N per jurnal (1 = terbaru [default]; 2 = HANYA volume terakhir kedua [tambahan tanpa ulang vol-1 — jalankan: -stages=corpus -vol-n 2 -refresh -db <db sama>]; dst; N melebihi vol tersedia → cap ke vol terlama) — doc 43 §5.1")
 	oaiMaxPages := flag.Int("oai-max-pages", corpus.DefaultMaxPages, "cap halaman resumption OAI ListRecords per jurnal (safety; O-C4 — naikkan bila log: resumption > N halaman cap safety)")
 	journalIDs := flag.String("journal", "", "scope stage corpus, volume & ojs: daftar ID jurnal (mis. 673,689 — di PowerShell WAJIB kutip) | kosong = semua — utk smoke C6 & re-run per jurnal (doc 43 §5.7)")
 	// Teknis bagaimana scrape berjalan
@@ -818,7 +818,7 @@ func validLatestVol(v string) error {
 // validVolN memvalidasi -vol-n (scope stage corpus — doc 43 §5.1).
 func validVolN(n int) error {
 	if n < 1 {
-		return fmt.Errorf("-vol-n harus >= 1 (dapat %d) — 1 = volume terakhir", n)
+		return fmt.Errorf("-vol-n harus >= 1 (dapat %d) — 1 = volume terakhir, 2 = volume terakhir kedua, dst", n)
 	}
 	return nil
 }

@@ -282,7 +282,10 @@ func normName(s string) string {
 // default 1 volume terakhir, custom 2 dst). Rules jujur:
 //  1. vol ter-parse ≥1 → vol urut desc, pilih indeks N-1; record ikut bila
 //     vol==pilih ATAU (vol=0 & tahun==tahun(vol pilih)) → flag vol_missing.
-//  2. semua vol=0 → tahun terbesar (record year==tahun) → flag vol_fallback.
+//  2. semua vol=0 → tahun ke-N terbesar (record year==tahun pilih; N=1 =
+//     identik lama) → flag vol_fallback; N melebihi tahun tersedia → cap
+//     ke tahun terlama (pola rule-1).
+//  3. tanpa vol & tanpa tahun → vol_unparsed (0 picked, jujur).
 func FilterLatestVolume(recs []OAIRecord, volN int) VolFilter {
 	if volN < 1 {
 		volN = 1
@@ -341,17 +344,33 @@ func FilterLatestVolume(recs []OAIRecord, volN int) VolFilter {
 		return f
 	}
 
-	// Fallback: semua record tanpa vol ter-parse → tahun terbesar.
-	f := VolFilter{Year: withYear, Flag: "vol_fallback"}
+	// Fallback: semua record tanpa vol ter-parse → tahun ke-N (terbesar
+	// dulu; volN dihormati — N=1 identik lama, N=2 = tahun ke-2 =
+	// "rilisan sebelumnya" utk jurnal tanpa vol; cap ke tahun terlama
+	// bila N melebihi jumlah tahun unik — pola rule-1).
 	if withYear == 0 {
-		f.Flag = "vol_unparsed" // tanpa vol & tanpa tahun — record gagal total
-		return f
+		return VolFilter{Flag: "vol_unparsed"} // tanpa vol & tanpa tahun — record gagal total
 	}
+	ym := map[int64]int64{}
 	for _, r := range recs {
 		if r.Deleted {
 			continue
 		}
-		if r.RecordYear() == withYear {
+		if y := r.RecordYear(); y > 0 {
+			ym[y] = 0
+		}
+	}
+	years := makeVolKeys(ym) // unik terurut desc (pola vols)
+	if volN > len(years) {
+		volN = len(years)
+	}
+	pick := years[volN-1]
+	f := VolFilter{Year: pick, Flag: "vol_fallback"}
+	for _, r := range recs {
+		if r.Deleted {
+			continue
+		}
+		if r.RecordYear() == pick {
 			f.Picked = append(f.Picked, r)
 		}
 	}

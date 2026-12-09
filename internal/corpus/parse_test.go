@@ -256,6 +256,25 @@ func TestFilterLatestVolume(t *testing.T) {
 			f.Vol, f.Year, f.Flag, len(f.Picked))
 	}
 
+	// Fallback N=2 → tahun ke-2 (2024) — volN dihormati di cabang tahun
+	// (tambahan volume utk jurnal tanpa metadata vol).
+	novolN := []OAIRecord{
+		mk("a", "", "2025-01-01"),
+		mk("b", "", "2024-01-01"),
+		mk("c", "", "2024-06-01"),
+		mk("d", "", "2023-01-01"),
+	}
+	f = FilterLatestVolume(novolN, 2)
+	if f.Year != 2024 || f.Flag != "vol_fallback" || len(f.Picked) != 2 {
+		t.Errorf("fallback N=2 = year%d flag%q picked%d — mau 2025→2024/vol_fallback/2",
+			f.Year, f.Flag, len(f.Picked))
+	}
+	// N melebihi jumlah tahun unik → cap ke tahun terlama (pola rule-1).
+	f = FilterLatestVolume(novolN, 9)
+	if f.Year != 2023 || len(f.Picked) != 1 {
+		t.Errorf("fallback N=9 = year%d picked%d — mau cap 2023/1", f.Year, len(f.Picked))
+	}
+
 	// Tanpa vol & tanpa tahun → vol_unparsed, 0 picked (jujur).
 	none := []OAIRecord{mk("c", "", "tanpa tahun")}
 	f = FilterLatestVolume(none, 1)
