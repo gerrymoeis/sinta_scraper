@@ -436,8 +436,15 @@ func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageRepor
 		switch {
 		case oaiSt.Partial:
 			rep.OAIPartial++
-			logf("[corpus] j%d %q: OAI PARTIAL — server total=%d, unik diterima=%d (kurang %d; dup %d dibuang) — kelengkapan TAK terbukti (server kehilangan record)",
-				t.ID, t.Name, oaiSt.Total, oaiSt.Unique, int(oaiSt.Total)-oaiSt.Unique, oaiSt.Dup)
+			// F1: penyebab jujur dari diagnosis partisi (pagu/depth/grain/
+			// tuntas) — jangan blanket "server kehilangan record" (C2: 10 dari
+			// 22 partial berhenti di pagu tapi dituduh server).
+			penyebab := "partisi tak tercatat (tak terduga — laporkan)"
+			if oaiSt.Part != nil {
+				penyebab = oaiSt.Part.penyebabKurang()
+			}
+			logf("[corpus] j%d %q: OAI PARTIAL — server total=%d, unik diterima=%d (kurang %d; dup %d dibuang) — kelengkapan TAK terbukti: %s",
+				t.ID, t.Name, oaiSt.Total, oaiSt.Unique, int(oaiSt.Total)-oaiSt.Unique, oaiSt.Dup, penyebab)
 		case oaiSt.Total > 0 || oaiSt.Dup > 0:
 			logf("[corpus] j%d %q: OAI kelengkapan OK — server total=%d, unik=%d (dup %d dibuang)",
 				t.ID, t.Name, oaiSt.Total, oaiSt.Unique, oaiSt.Dup)
@@ -562,6 +569,9 @@ type oaiStats struct {
 	Unique  int  // record unik (dedupe identifier) — pola seen apimerge.go:424
 	Dup     int  // duplikat dibuang (halaman saling tindih — bug resumption server)
 	Partial bool // Unique < Total → kelengkapan TAK terbukti (R2)
+	// F1 (doc 46 §7): diagnosis terminal partisi R3 — nil bila partisi tak
+	// dipanggil (langkah-1 sehat). penyebabKurang() = penyebab jujur verdict.
+	Part *partDiag
 }
 
 // fetchListRecords = langkah-1 (rentang penuh, URL identik perilaku lama) +
@@ -580,7 +590,7 @@ func fetchListRecords(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIR
 	// jaring pengaman #1 — partisi gagal pun tak pernah lebih buruk dari
 	// tanpa R3. Dup antar-langkah BUKAN bug server (overlap by design) → tak
 	// dihitung; Dup internal tiap rantai tetap jujur terhitung.
-	partRecs, partDup, perr := partitionAdaptif(cfg, rep, base)
+	partRecs, partDup, diag, perr := partitionAdaptif(cfg, rep, base)
 	seen := make(map[string]bool, len(all)+len(partRecs))
 	for _, r := range all {
 		if r.Identifier != "" {
@@ -599,14 +609,18 @@ func fetchListRecords(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIR
 	stats.Unique = len(all)
 	stats.Dup += partDup
 	stats.Partial = stats.Total > 0 && int64(stats.Unique) < stats.Total
+	stats.Part = &diag // F1: diagnosis ikut mengalir ke verdict berjid (OAI PARTIAL)
 	if cfg.Logf != nil {
 		switch {
 		case perr != nil:
-			cfg.Logf("[corpus] R3 partisi GAGAL: %v — union sejauh ini dipertahankan", perr)
+			cfg.Logf("[corpus] R3 partisi GAGAL: %v — union sejauh ini dipertahankan (%d window · %d GET terpakai)",
+				perr, diag.win, diag.get)
 		case stats.Partial:
-			cfg.Logf("[corpus] R3 partisi: unik akhir %d < server total %d → MASIH KURANG", stats.Unique, stats.Total)
+			cfg.Logf("[corpus] R3 partisi: unik akhir %d < server total %d → MASIH KURANG — penyebab: %s",
+				stats.Unique, stats.Total, diag.penyebabKurang())
 		default:
-			cfg.Logf("[corpus] R3 partisi: unik akhir %d ≥ server total %d → LENGKAP TERBUKTI", stats.Unique, stats.Total)
+			cfg.Logf("[corpus] R3 partisi: unik akhir %d ≥ server total %d → LENGKAP TERBUKTI (%d window · %d GET terpakai)",
+				stats.Unique, stats.Total, diag.win, diag.get)
 		}
 	}
 	return all, stats, nil
@@ -935,7 +949,11 @@ func getRetryOAI(cfg StageConfig, rawURL, referer string, backoffs []time.Durati
 		}
 		time.Sleep(backoffs[attempt])
 	}
-	return body, st, final, len(backoffs) + 1, nil
+	// F1 (doc 46 §7): pertahankan error TRANSPORT terakhir (st=0) — jangan
+	// ditelan jadi err=<nil> (C2: 3× "status=0 err=<nil>" menyesatkan).
+	// Status transien tanpa error transport (mis. 500) tetap err=nil apa
+	// adanya — caller menilai st != 200.
+	return body, st, final, len(backoffs) + 1, err
 }
 
 // solverGet = gerbang solver: hit=true hanya bila SolverMode + status WAF
@@ -979,7 +997,7 @@ func stageVerify(rep *StageReport, logf func(string, ...any)) {
 		// di-skip) → gagal verify = exit 1 permanen tanpa jalan keluar.
 		// Sinyalnya tetap LOUD di sini + log OAI PARTIAL + [RINGKASAN].
 		if rep.OAIPartial > 0 {
-			rep.VerifyMsg += fmt.Sprintf(" | oai_partial %d (server kehilangan record — bukan kegagalan run)",
+			rep.VerifyMsg += fmt.Sprintf(" | oai_partial %d (defisit kelengkapan — penyebab per jurnal di log OAI PARTIAL; bukan kegagalan run)",
 				rep.OAIPartial)
 		}
 	} else {

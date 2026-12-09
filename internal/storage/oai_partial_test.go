@@ -3,10 +3,10 @@ package storage
 // ==== oai_partial_test.go — kolom journals.oai_partial (doc 46, approve user) ====
 //
 // Kontrak: NULL = tak diukur (jalur API-merge/skip/tanpa OAI — jujur);
-// 0 = OAI terukur LENGKAP; 1 = OAI terukur DEFISIT (server kehilangan
-// record — sinyal R1/R2/R3). CorpusTargets membawa dua bool (Measured +
-// Partial); SetOAIPartial menulis saat OAI sukses. Migrasi ALTER idempoten
-// (Open 2× = tanpa error, nilai tetap).
+// 0 = OAI terukur LENGKAP; 1 = OAI terukur DEFISIT (unik < total server —
+// sinyal R1/R2/R3; penyebab per jurnal di log, F1). CorpusTargets membawa
+// dua bool (Measured + Partial); SetOAIPartial menulis saat OAI sukses.
+// Migrasi ALTER idempoten (Open 2× = tanpa error, nilai tetap).
 
 import (
 	"path/filepath"

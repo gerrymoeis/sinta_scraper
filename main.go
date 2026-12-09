@@ -521,7 +521,7 @@ func main() {
 			log.Printf("[RINGKASAN] corpus  : articles=%d oai_get=%d crossref_get=%d embargo=%d vol_miss=%d vol_fall=%d",
 				corpusRes.ArticlesWritten, corpusRes.OAIGet, corpusRes.CrossrefGET, corpusRes.EmbargoFound,
 				corpusRes.FlagVolMiss, corpusRes.FlagVolFall)
-			log.Printf("[RINGKASAN] corpus  : oai_total=%d oai_uniq=%d oai_dup=%d oai_partial=%d (R1 — doc 46: uniq<total = server kehilangan record)",
+			log.Printf("[RINGKASAN] corpus  : oai_total=%d oai_uniq=%d oai_dup=%d oai_partial=%d (R1 — doc 46: uniq<total = defisit kelengkapan, penyebab per jurnal di log OAI PARTIAL)",
 				corpusRes.OAITotal, corpusRes.OAIUnique, corpusRes.OAIDup, corpusRes.OAIPartial)
 			log.Printf("[RINGKASAN] corpus  : verifikasi %s", corpusRes.VerifyMsg)
 		}

@@ -10,8 +10,15 @@ package corpus
 //  3. Belah 2 = OVERLAP di midpoint (bukan celah) — gap = record hilang.
 //  4. Server tak mendukung tanggal (badGranularity) → abort jujur, hasil
 //     langkah-1 dipertahankan (tak pernah lebih buruk).
+//  5. F1 (doc 46 §7): alasan terminal partisi TERCATAT & BEDA jujur — pagu
+//     window · pagu GET · split habis (depth/granularitas) · tuntas — verdict
+//     TAK PERNAH menyalahkan server saat partisi berhenti di pagu/depth
+//     (bukti C2: 10 dari 22 partial berhenti di pagu tapi dituduh server).
+//  6. Klaim "server kehilangan record" HANYA pada tuntas (seluruh window
+//     dijawab server — sisa defisit ada di sisi server).
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -211,5 +218,240 @@ func TestPartitionBadGranularityFallback(t *testing.T) {
 	joined := strings.Join(logs, "\n")
 	if !strings.Contains(joined, "R3 partisi GAGAL") || !strings.Contains(joined, "badGranularity") {
 		t.Errorf("log harus jujur menyebut GAGAL + badGranularity:\n%s", joined)
+	}
+}
+
+// ==== F1 (doc 46 §7): diagnosis terminal partisi ====
+
+// winDefisit = satu halaman window DEFISIT: unik len(ids) < total len(ids)+1
+// (resumptionToken completeListSize TANPA teks → Total terbaca, Token="" →
+// rantai berhenti dalam 1 GET).
+func winDefisit(ids ...string) string {
+	recs := ""
+	for _, id := range ids {
+		recs += oaiRec("oai:j1.test:" + id)
+	}
+	return oaiWrap(recs + fmt.Sprintf(`<resumptionToken completeListSize="%d"></resumptionToken>`, len(ids)+1))
+}
+
+// winSehat = satu halaman window TANPA defisit (tak ada token = jawaban
+// lengkap per protokol OAI → Total=0 → gugus defisit tak memicu belah).
+func winSehat(ids ...string) string {
+	recs := ""
+	for _, id := range ids {
+		recs += oaiRec("oai:j1.test:" + id)
+	}
+	return oaiWrap(recs)
+}
+
+// winURL = URL window partisi [from,until] (pola oaiListURL).
+func winURL(from, until string) string {
+	return partBase + "?verb=ListRecords&metadataPrefix=oai_dc&from=" + from + "&until=" + until
+}
+
+// seedPartisiDefisit = langkah-1 dgn defisit (total 4, unik 3) → fetchListRecords
+// memicu partisi R3.
+func seedPartisiDefisit(m *mockGetter) {
+	m.set(oaiJ1, partSeedP1, 200)
+	m.set(oaiJ1p2, partSeedP2, 200)
+}
+
+// TestPartitionPaguWindowJujur — pagu WINDOW tercapai → penyebab "berhenti
+// di pagu window" + usage tercatat; TANPA tuduhan "server kehilangan record"
+// (partisi belum selesai menjelajah — C2: 10 dari 22 partial begini).
+func TestPartitionPaguWindowJujur(t *testing.T) {
+	simpan := partMaxWindow
+	partMaxWindow = 2
+	defer func() { partMaxWindow = simpan }()
+
+	m := &mockGetter{}
+	seedPartisiDefisit(m)
+	mid := midpointDate(oaiPartRootFrom, partNow)
+	m.set(partRootURL(), winDefisit("A", "B", "C"), 200)              // root defisit → belah
+	m.set(winURL(oaiPartRootFrom, mid), winSehat("A", "B", "C"), 200) // anak kiri (anak kanan tak terjangkau pagu)
+
+	rep := &StageReport{}
+	var logs []string
+	cfg := corpusCfg(m)
+	cfg.Logf = func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+	recs, stats, err := fetchListRecords(cfg, rep, partBase)
+	if err != nil {
+		t.Fatalf("fetchListRecords: %v", err)
+	}
+	if len(recs) != 3 || !stats.Partial {
+		t.Errorf("recs=%d partial=%v — mau 3/true (union 3 < total 4)", len(recs), stats.Partial)
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "berhenti di pagu window 2") {
+		t.Errorf("penyebab pagu window harus tercatat:\n%s", joined)
+	}
+	if !strings.Contains(joined, "MASIH KURANG — penyebab: berhenti di pagu window 2") {
+		t.Errorf("verdict MASIH KURANG harus menyebut penyebab pagu:\n%s", joined)
+	}
+	if !strings.Contains(joined, "2 window · 2 GET terpakai") {
+		t.Errorf("usage window/GET harus tercatat:\n%s", joined)
+	}
+	if strings.Contains(joined, "server kehilangan") {
+		t.Errorf("pagu BUKAN bukti server-loss — jangan klaim server kehilangan:\n%s", joined)
+	}
+}
+
+// TestPartitionPaguGETJujur — pagu GET tercapai → penyebab "berhenti di pagu
+// GET" (jangan disamakan dgn pagu window).
+func TestPartitionPaguGETJujur(t *testing.T) {
+	simpan := partMaxGet
+	partMaxGet = 1
+	defer func() { partMaxGet = simpan }()
+
+	m := &mockGetter{}
+	seedPartisiDefisit(m)
+	m.set(partRootURL(), winDefisit("A", "B", "C"), 200) // 1 GET → pagu di anak
+
+	rep := &StageReport{}
+	var logs []string
+	cfg := corpusCfg(m)
+	cfg.Logf = func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+	_, stats, err := fetchListRecords(cfg, rep, partBase)
+	if err != nil {
+		t.Fatalf("fetchListRecords: %v", err)
+	}
+	if !stats.Partial {
+		t.Errorf("partial=false — mau true (union 3 < total 4)")
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "berhenti di pagu GET 1") {
+		t.Errorf("penyebab pagu GET harus tercatat:\n%s", joined)
+	}
+	if !strings.Contains(joined, "1 window · 1 GET terpakai") {
+		t.Errorf("usage harus tercatat (1 window root · 1 GET):\n%s", joined)
+	}
+	if strings.Contains(joined, "server kehilangan") {
+		t.Errorf("pagu GET BUKAN bukti server-loss:\n%s", joined)
+	}
+}
+
+// TestPartitionDepthHabisJujur — defisit mentok pagu depth → "split habis"
+// (depth tercatat), TANPA tuduhan server (partisi belum tuntas).
+func TestPartitionDepthHabisJujur(t *testing.T) {
+	simpan := partMaxDepth
+	partMaxDepth = 1
+	defer func() { partMaxDepth = simpan }()
+
+	m := &mockGetter{}
+	seedPartisiDefisit(m)
+	mid := midpointDate(oaiPartRootFrom, partNow)
+	m.set(partRootURL(), winDefisit("A", "B", "C"), 200)      // root defisit → belah (depth 0)
+	m.set(winURL(oaiPartRootFrom, mid), winDefisit("A"), 200) // kiri defisit → depth 1 ≥ 1 → mentok
+	m.set(winURL(mid, partNow), winSehat("B", "C"), 200)      // kanan sehat
+
+	rep := &StageReport{}
+	var logs []string
+	cfg := corpusCfg(m)
+	cfg.Logf = func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+	_, stats, err := fetchListRecords(cfg, rep, partBase)
+	if err != nil {
+		t.Fatalf("fetchListRecords: %v", err)
+	}
+	if !stats.Partial {
+		t.Errorf("partial=false — mau true (union 3 < total 4)")
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "split habis: 1 window mentok depth 1") {
+		t.Errorf("terminal depth harus tercatat:\n%s", joined)
+	}
+	if strings.Contains(joined, "server kehilangan") {
+		t.Errorf("depth habis BUKAN bukti server-loss:\n%s", joined)
+	}
+}
+
+// TestPartitionGrainHabisJujur — rantai defisit kiri terus-menerus sampai
+// rentang ≤1 hari (midpointDate → "") → terminal granularitas tercatat;
+// pagu window/GET tak tercapai (≈33 window < 64).
+func TestPartitionGrainHabisJujur(t *testing.T) {
+	m := &mockGetter{}
+	seedPartisiDefisit(m)
+	m.set(partRootURL(), winDefisit("A"), 200)
+	from, until := oaiPartRootFrom, partNow
+	for i := 0; i < 40; i++ {
+		mid := midpointDate(from, until)
+		if mid == "" {
+			break // window [from,until] defisit (fixture iterasi sebelumnya) → grain
+		}
+		m.set(winURL(from, mid), winDefisit("A"), 200)     // kiri: defisit → belah lagi
+		m.set(winURL(mid, until), winSehat("A", "B"), 200) // kanan: sehat → berhenti
+		until = mid                                        // rantai menyusuri KIRI: from tetap 1900, until menyusut
+	}
+
+	rep := &StageReport{}
+	var logs []string
+	cfg := corpusCfg(m)
+	cfg.Logf = func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+	_, stats, err := fetchListRecords(cfg, rep, partBase)
+	if err != nil {
+		t.Fatalf("fetchListRecords: %v", err)
+	}
+	if !stats.Partial {
+		t.Errorf("partial=false — mau true (union 3 < total 4)")
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "split habis: 1 window rentang ≤1 hari tak bisa belah") {
+		t.Errorf("terminal granularitas harus tercatat:\n%s", joined)
+	}
+	if strings.Contains(joined, "server kehilangan") {
+		t.Errorf("granularitas habis BUKAN bukti server-loss:\n%s", joined)
+	}
+}
+
+// TestPartitionTuntasKlaimServer — seluruh window DIJAWAB server (tak kena
+// pagu/depth/grain) tapi union < total → klaim "server kehilangan record"
+// SAH (angka server tak konsisten dgn jawabannya sendiri).
+func TestPartitionTuntasKlaimServer(t *testing.T) {
+	m := &mockGetter{}
+	seedPartisiDefisit(m)
+	mid := midpointDate(oaiPartRootFrom, partNow)
+	m.set(partRootURL(), winDefisit("A", "B", "C"), 200)         // root defisit → belah
+	m.set(winURL(oaiPartRootFrom, mid), winSehat("A", "B"), 200) // kiri sehat
+	m.set(winURL(mid, partNow), winSehat("B", "C"), 200)         // kanan sehat → tuntas
+
+	rep := &StageReport{}
+	var logs []string
+	cfg := corpusCfg(m)
+	cfg.Logf = func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+	_, stats, err := fetchListRecords(cfg, rep, partBase)
+	if err != nil {
+		t.Fatalf("fetchListRecords: %v", err)
+	}
+	if !stats.Partial {
+		t.Errorf("partial=false — mau true (union 3 < total 4)")
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "partisi tuntas (seluruh window dijawab server) — sisa defisit = server kehilangan record") {
+		t.Errorf("tuntas + kurang = klaim server-loss SAH harus tercatat:\n%s", joined)
+	}
+}
+
+// TestPartDiagKombinasi — unit murni: kombinasi pagu ganda (window+GET) dan
+// error window → penyebab benar, tanpa klaim server.
+func TestPartDiagKombinasi(t *testing.T) {
+	// pagu ganda
+	st := &partState{windows: partMaxWindow, capWin: true, capGet: true}
+	d := st.diag(partMaxGet)
+	if !strings.Contains(d.why, "pagu window") || !strings.Contains(d.why, "GET") {
+		t.Errorf("pagu ganda: why=%q — harus menyebut window DAN GET", d.why)
+	}
+	if strings.Contains(d.penyebabKurang(), "server kehilangan") {
+		t.Errorf("pagu ganda tak boleh klaim server: %q", d.penyebabKurang())
+	}
+	// error window (GAGAL) → error asli ikut jujur, tanpa klaim server
+	st = &partState{err: errors.New("GET x status=0 err=boom")}
+	d = st.diag(3)
+	if !strings.Contains(d.why, "partisi gagal") || !strings.Contains(d.why, "boom") {
+		t.Errorf("gagal: why=%q — harus menyebut 'partisi gagal' + error asli", d.why)
+	}
+	if strings.Contains(d.penyebabKurang(), "server kehilangan") {
+		t.Errorf("gagal tak boleh klaim server: %q", d.penyebabKurang())
+	}
+	if d.win != 0 || d.get != 3 {
+		t.Errorf("usage win/get = %d/%d — mau 0/3", d.win, d.get)
 	}
 }

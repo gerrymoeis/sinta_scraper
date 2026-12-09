@@ -6,13 +6,16 @@ package corpus
 //  1. Halaman SEHAT = tepat 1 GET (nol retry → nol tidur) — biaya identik R3.
 //  2. Gagal transien → retry dgn backoff (inject 0 dtk via cfg.OAIBackoffs)
 //     → halaman PULIH, harvest lanjut (bukan buang seluruh jurnal).
-//  3. Habis backoff → jujur: status terakhir diserahkan apa adanya.
+//  3. Habis backoff → jujur: status + error TERAKHIR diserahkan apa adanya
+//     (F1: error transport asli tak boleh ditelan — pesan GAGAL jujur).
 //  4. Status non-transien (404) = TANPA retry (1 GET) — pola getRetry lama.
 //  5. fetchWindow: halaman resumption gagal sementara lalu pulih → rantai
 //     selesai; OAIGet menghitung SETIAP percobaan GET (biaya jujur — retry
 //     menambah request HANYA setelah kegagalan).
 
 import (
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -141,5 +144,32 @@ func TestFetchWindowTokenPulihRetry(t *testing.T) {
 	}
 	if rep.OAIGet != 4 {
 		t.Errorf("OAIGet = %d — mau 4 (1 p1 + 3 p2 percobaan) — hitungan percuobaan", rep.OAIGet)
+	}
+}
+
+// errGetter = mock gagal TRANSPORT selamanya (st=0 + err non-nil) — utk
+// membuktikan getRetryOAI mempertahankan error ASLI setelah backoff habis (F1).
+type errGetter struct{ hits int }
+
+func (g *errGetter) GetPlain(_, _ string) ([]byte, int, string, error) {
+	g.hits++
+	return nil, 0, "", errors.New("connection refused (mock transport)")
+}
+
+// TestGetRetryOAIHabisBackoffErrTransportDipertahankan — F1: transport gagal
+// terus → habis backoff → error asli (bukan nil) diserahkan ke caller →
+// pesan "GET ... status=0 err=<connection refused...>" jujur (C2: 3 GAGAL
+// berbunyi err=<nil> karena error ditelan).
+func TestGetRetryOAIHabisBackoffErrTransportDipertahankan(t *testing.T) {
+	g := &errGetter{}
+	cfg := corpusCfg(g)
+	cfg.OAIBackoffs = []time.Duration{0, 0}
+
+	_, st, _, n, err := getRetryOAI(cfg, oaiJ1, "", oaiBackoffs(cfg))
+	if err == nil || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("habis backoff harus PERTAHANKAN error transport asli, dapat: %v", err)
+	}
+	if st != 0 || n != 3 {
+		t.Errorf("st/n = %d/%d — mau 0/3 (transport gagal terus, 1 + 2 backoff)", st, n)
 	}
 }

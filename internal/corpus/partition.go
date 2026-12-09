@@ -24,6 +24,12 @@ package corpus
 //   5. Verifikasi jujur: unik akhir vs server total → LENGKAP TERBUKTI /
 //      MASIH KURANG / GAGAL (log selalu menyebut status).
 //
+// F1 (doc 46 §7): alasan TERMINAL partisi selalu tercatat (partDiag — pagu
+// window/GET · split habis depth/granularitas · tuntas · gagal) + usage
+// window/GET terpakai → verdict tak pernah menyalahkan server bila partisi
+// berhenti lebih awal (bukti C2: 10 dari 22 partial berhenti di pagu tapi
+// dituduh "server kehilangan record").
+//
 // Keputusan desain: server TAK mendukung format tanggal (badGranularity) →
 // ABORT jujur (bukan hardcode rentang aman): window pertama gagal → seluruh
 // partisi berhenti, langkah-1 dipertahankan. Ditolak: hardcode rentang aman
@@ -31,6 +37,8 @@ package corpus
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -39,6 +47,12 @@ const (
 	// record sebelum 1900 mustahil; from/until opsional server: rentang
 	// penuh = from=1900-01-01 sampai Now).
 	oaiPartRootFrom = "1900-01-01"
+)
+
+// PAGU partisi per jurnal — VAR (bukan const) supaya test bisa menyetel pagu
+// kecil (repo tanpa t.Parallel → global aman antar test; production tak
+// pernah menulis). Nilai default = keputusan desain R3 (biaya terkendali).
+var (
 	// partMaxWindow = pagu window partisi per jurnal (belah 2 sampai kedalaman
 	// 6 = 127 window melebihi pagu → pagu pengendali utama).
 	partMaxWindow = 64
@@ -88,20 +102,75 @@ func midpointDate(from, until string) string {
 // partState = keadaan rekursi partisi SATU jurnal: dedupe lintas-window
 // (partSeen — overlap midpoint by design), dup internal rantai, pagu, dan
 // error abort pertama (window gagal total → berhenti, bukan senyap).
+// Field cap*/ *Hit (F1) = jejak terminal jujur utk diagnosis penyebab.
 type partState struct {
-	seen    map[string]bool
-	dup     int
-	windows int
-	get0    int   // rep.OAIGet saat partisi mulai (pagu GET)
-	err     error // abort pertama (window error non-noRecordsMatch)
-	capped  bool  // pagu window/GET tercapai → berhenti jujur
+	seen     map[string]bool
+	dup      int
+	windows  int
+	get0     int   // rep.OAIGet saat partisi mulai (pagu GET)
+	err      error // abort pertama (window error non-noRecordsMatch)
+	capped   bool  // pagu window/GET tercapai → berhenti jujur
+	capWin   bool  // F1: pagu WINDOW tercapai
+	capGet   bool  // F1: pagu GET tercapai
+	depthHit int   // F1: window defisit mentok partMaxDepth (tak bisa belah)
+	grainHit int   // F1: window defisit rentang ≤1 hari (tak bisa belah)
+}
+
+// partDiag = diagnosis jujur terminal partisi SATU jurnal (F1 — doc 46 §7):
+// alasan terminal (why — netral, TANPA klaim server) + biaya terpakai.
+// why=alasan dasar; klaim server-loss HANYA lewat penyebabKurang() saat
+// tuntas (seluruh window dijawab server).
+type partDiag struct {
+	why    string // alasan terminal (netral)
+	tuntas bool   // partisi habis dieksplorasi → klaim server-loss sah
+	win    int    // window partisi terpakai
+	get    int    // GET partisi terpakai (rep.OAIGet - get0)
+}
+
+// diag = rangkum keadaan akhir partisi jadi penyebab terminal + usage.
+// Urutan switch = prioritas penjelasan: gagal > pagu > split habis > tuntas.
+func (st *partState) diag(gets int) partDiag {
+	d := partDiag{win: st.windows, get: gets}
+	switch {
+	case st.err != nil:
+		d.why = fmt.Sprintf("partisi gagal: %v", st.err)
+	case st.capWin && st.capGet:
+		d.why = fmt.Sprintf("berhenti di pagu window %d + GET %d (sisa window tak dikunjungi)", partMaxWindow, partMaxGet)
+	case st.capWin:
+		d.why = fmt.Sprintf("berhenti di pagu window %d (sisa window tak dikunjungi)", partMaxWindow)
+	case st.capGet:
+		d.why = fmt.Sprintf("berhenti di pagu GET %d (sisa window tak dikunjungi)", partMaxGet)
+	case st.depthHit > 0 || st.grainHit > 0:
+		var b []string
+		if st.depthHit > 0 {
+			b = append(b, fmt.Sprintf("%d window mentok depth %d", st.depthHit, partMaxDepth))
+		}
+		if st.grainHit > 0 {
+			b = append(b, fmt.Sprintf("%d window rentang ≤1 hari tak bisa belah", st.grainHit))
+		}
+		d.why = "split habis: " + strings.Join(b, " · ")
+	default:
+		d.why = "partisi tuntas (seluruh window dijawab server)"
+		d.tuntas = true
+	}
+	return d
+}
+
+// penyebabKurang = penyebab utk verdict MASIH KURANG / OAI PARTIAL. Klaim
+// "server kehilangan record" HANYA bila tuntas: seluruh window sudah dijawab
+// server (tak ada pagu/depth/grain/gagal) → sisa defisit ada di sisi server.
+func (d partDiag) penyebabKurang() string {
+	if d.tuntas {
+		return d.why + " — sisa defisit = server kehilangan record / angka server tak konsisten"
+	}
+	return d.why
 }
 
 // partitionAdaptif = entry R3: panggil setelah langkah-1 defisit. Return
-// (record baru utk union, dup internal partisi, error abort). Pemanggil
-// melakukan union + verifikasi — interface kecil supaya fetchListRecords
-// tetap jadi satu-satunya pemilik stats akhir.
-func partitionAdaptif(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIRecord, int, error) {
+// (record baru utk union, dup internal partisi, diagnosis terminal, error
+// abort). Pemanggil melakukan union + verifikasi — interface kecil supaya
+// fetchListRecords tetap jadi satu-satunya pemilik stats akhir.
+func partitionAdaptif(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIRecord, int, partDiag, error) {
 	until := cfg.Now
 	if until.IsZero() {
 		until = time.Now() // konvensi StageConfig.Now (stage.go:170)
@@ -115,11 +184,13 @@ func partitionAdaptif(cfg StageConfig, rep *StageReport, oaiBase string) ([]OAIR
 		get0: rep.OAIGet,
 	}
 	recs := partitionRentang(cfg, rep, oaiBase, oaiPartRootFrom, until.Format("2006-01-02"), 0, st)
-	if cfg.Logf != nil && st.capped {
-		cfg.Logf("[corpus] R3: pagu tercapai (%d window / %d GET) → berhenti (sisa window tak dikunjungi)",
-			partMaxWindow, partMaxGet)
+	d := st.diag(rep.OAIGet - st.get0)
+	if cfg.Logf != nil {
+		// F1: SATU baris diagnosis selalu tercatat (bukan hanya saat pagu) —
+		// alasan terminal + usage window/GET, sebelum baris verdict.
+		cfg.Logf("[corpus] R3 partisi: %s — %d window · %d GET terpakai", d.why, d.win, d.get)
 	}
-	return recs, st.dup, st.err
+	return recs, st.dup, d, st.err
 }
 
 // partitionRentang = rekursi satu window [from, until]:
@@ -139,6 +210,10 @@ func partitionRentang(cfg StageConfig, rep *StageReport, oaiBase, from, until st
 	}
 	if st.windows >= partMaxWindow || rep.OAIGet-st.get0 >= partMaxGet {
 		st.capped = true
+		// F1: catat MANA pagu yang memotong (window/GET/duanya) — penyebab
+		// jujur utk verdict, bukan "server kehilangan record".
+		st.capWin = st.windows >= partMaxWindow
+		st.capGet = rep.OAIGet-st.get0 >= partMaxGet
 		return nil
 	}
 	st.windows++
@@ -162,9 +237,19 @@ func partitionRentang(cfg StageConfig, rep *StageReport, oaiBase, from, until st
 		out = append(out, r)
 	}
 	// defisit → belah 2 (overlap midpoint), asal pagu/depth/rentang mengizinkan.
+	// F1: alasan TAK-bisa-belah DICATAT (grain/depth) — terminal jangan senyap;
+	// window sehat/kosong = berhenti normal (tak dicatat, bukan penyebab).
 	if wstats.Total > 0 && int64(wstats.Unique) < wstats.Total {
 		mid := midpointDate(from, until)
-		if mid != "" && depth < partMaxDepth && !st.capped {
+		switch {
+		case st.capped:
+			// pagu sudah kecatat di capWin/capGet — jangan terhitung sbg
+			// terminal lain (defensive; capped tak pernah terjadi di sini).
+		case mid == "":
+			st.grainHit++ // rentang ≤1 hari: belah lagi = leaf celangak (#1)
+		case depth >= partMaxDepth:
+			st.depthHit++ // mentok pagu depth — jujur tercatat (F1)
+		default:
 			if cfg.Logf != nil {
 				cfg.Logf("[corpus] R3: window %s..%s defisit (unik %d < total %d) → belah di %s",
 					from, until, wstats.Unique, wstats.Total, mid)
