@@ -156,4 +156,66 @@ func TestDeriveArticleMetaP1OriginCrossref(t *testing.T) {
 	}
 }
 
+// ==== P1-7 / Q6 turunan CC→free (review data C3 — approve 10 Des 2026) ====
+
+// TestDeriveOACCturunan — aturan Q6: lisensi CC + TANPA sinyal akses lain →
+// free + oa_src=derived_license; sinyal bukti langsung TIDAK ditimpa
+// (embargo → restricted; pernyataan OAI → oa_src=oai); non-CC → unknown.
+func TestDeriveOACCturunan(t *testing.T) {
+	target := &storage.CorpusTarget{ID: 3, Name: "Jurnal OA", Canonical: "https://o.test/index.php/o"}
+	base := func(rights string, cr CrossrefItem) (OAIRecord, CrossrefWorks) {
+		rec := OAIRecord{
+			Identifier: "oai:o.test:1", Title: "Artikel OA",
+			Identifiers: []string{"https://o.test/index.php/o/article/view/1", "doi:10.1/oa"},
+			Rights:      []string{rights},
+		}
+		w := CrossrefWorks{Items: map[string]CrossrefItem{}}
+		if cr.DOI != "" {
+			w.Items[cr.DOI] = cr
+		}
+		return rec, w
+	}
+	t.Run("cc_tanpa_sinyal_free", func(t *testing.T) {
+		rec, w := base("https://creativecommons.org/licenses/by/4.0/", CrossrefItem{DOI: "10.1/oa"})
+		row, ok, _ := deriveArticle(target, rec, w, VolFilter{}, 0, storage.ArticleSourceOAI)
+		if !ok || row.OAStatus != OAFree {
+			t.Fatalf("oa = %q — mau free (turunan Q6)", row.OAStatus)
+		}
+		if !strings.Contains(row.Provenance, `"oa_src":"derived_license"`) {
+			t.Errorf("prov = %s — mau derived_license", row.Provenance)
+		}
+	})
+	t.Run("embargo_tidak_ditimpa", func(t *testing.T) {
+		rec, w := base("https://creativecommons.org/licenses/by/4.0/", CrossrefItem{
+			DOI: "10.1/oa", Embargo: true})
+		row, ok, _ := deriveArticle(target, rec, w, VolFilter{}, 0, storage.ArticleSourceOAI)
+		if !ok || row.OAStatus != OARestricted {
+			t.Fatalf("oa = %q — embargo harus tetap restricted (bukti langsung menang)", row.OAStatus)
+		}
+		if strings.Contains(row.Provenance, "derived_license") {
+			t.Errorf("prov = %s — embargo bukan derived", row.Provenance)
+		}
+	})
+	t.Run("pernyataan_oai_menang", func(t *testing.T) {
+		rec, w := base("Open Access Journal — CC BY 4.0", CrossrefItem{DOI: "10.1/oa"})
+		row, ok, _ := deriveArticle(target, rec, w, VolFilter{}, 0, storage.ArticleSourceOAI)
+		if !ok || row.OAStatus != OAFree {
+			t.Fatalf("oa = %q — mau free", row.OAStatus)
+		}
+		if !strings.Contains(row.Provenance, `"oa_src":"oai"`) {
+			t.Errorf("prov = %s — bukti OAI harus menang (oa_src=oai, bukan derived)", row.Provenance)
+		}
+	})
+	t.Run("non_cc_tetap_unknown", func(t *testing.T) {
+		rec, w := base("Copyright 2025 — All Rights Reserved", CrossrefItem{DOI: "10.1/oa"})
+		row, ok, _ := deriveArticle(target, rec, w, VolFilter{}, 0, storage.ArticleSourceOAI)
+		if !ok || row.OAStatus != OAUnknown {
+			t.Fatalf("oa = %q — ARR/unknown tak boleh jadi free", row.OAStatus)
+		}
+		if !strings.Contains(row.Provenance, `"oa_src":"unknown"`) {
+			t.Errorf("prov = %s — oa_src tetap unknown", row.Provenance)
+		}
+	})
+}
+
 func ptrI64(v int64) *int64 { return &v }

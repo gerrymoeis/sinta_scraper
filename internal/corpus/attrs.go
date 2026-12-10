@@ -149,8 +149,9 @@ func canonCC(kind, ver string) string {
 
 // OACrossref = atribut akses dari bukti Crossref per-artikel (0 GET):
 // embargo (license start > now) → restricted · free-to-read → free ·
-// CC-saja / tanpa sinyal → ("", false): lisensi terbuka BUKAN bukti akses
-// gratis (kasus hybrid — asumsi dilarang, §6.x.8 D1 aturan 4).
+// CC-saja / tanpa sinyal → ("", false): bukti akses Crossref tak ada —
+// caller turunkan ke tahap berikut (Q6 10 Des 2026: unknown+CC → free
+// turunan derived_license di deriveArticle; bukti langsung tetap menang).
 func OACrossref(ci CrossrefItem) (string, bool) {
 	switch {
 	case ci.Embargo:

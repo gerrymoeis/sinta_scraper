@@ -613,19 +613,25 @@ func TestStageCorpusHappyPath(t *testing.T) {
 	if r.OAStatus != OARestricted || r.LicenseType != LicenseTypeUnknown {
 		t.Errorf("r125 atribut = %q/%q — mau restricted/unknown", r.OAStatus, r.LicenseType)
 	}
-	// r123: URL CC via OAI → license_type=CC BY 4.0; CC-saja BUKAN bukti
-	// akses gratis (hybrid) → oa=unknown.
+	// r123: URL CC via OAI → license_type=CC BY 4.0; turunan Q6 (review
+	// data C3 — approve 10 Des 2026): CC + TANPA sinyal akses lain →
+	// oa=free + jejak derived_license (MENGGANTIKAN aturan lama "CC-saja
+	// bukan bukti gratis" utk kasus unknown-saja).
 	r = byID["oai:j1.test:123"]
-	if r.LicenseType != "CC BY 4.0" || r.OAStatus != OAUnknown {
-		t.Errorf("r123 atribut = %q/%q — mau CC BY 4.0/unknown", r.LicenseType, r.OAStatus)
+	if r.LicenseType != "CC BY 4.0" || r.OAStatus != OAFree {
+		t.Errorf("r123 atribut = %q/%q — mau CC BY 4.0/free (turunan Q6)", r.LicenseType, r.OAStatus)
 	}
-	// r124: crossref license aktif (CC) tanpa sinyal akses → oa=unknown.
+	if !strings.Contains(r.Provenance, `"oa_src":"derived_license"`) {
+		t.Errorf("r123 provenance = %s — mau oa_src=derived_license (Q6)", r.Provenance)
+	}
+	// r124: crossref license aktif (CC) tanpa sinyal akses → Q6 turunan
+	// free + derived_license.
 	r = byID["oai:j1.test:124"]
-	if r.LicenseType != "CC BY 4.0" || r.OAStatus != OAUnknown {
-		t.Errorf("r124 atribut = %q/%q — mau CC BY 4.0/unknown", r.LicenseType, r.OAStatus)
+	if r.LicenseType != "CC BY 4.0" || r.OAStatus != OAFree {
+		t.Errorf("r124 atribut = %q/%q — mau CC BY 4.0/free (turunan Q6)", r.LicenseType, r.OAStatus)
 	}
-	if !strings.Contains(r.Provenance, `"oa_src"`) {
-		t.Errorf("r124 provenance = %s — mau jejak oa_src (doc 43 §6.x.8 D1)", r.Provenance)
+	if !strings.Contains(r.Provenance, `"oa_src":"derived_license"`) {
+		t.Errorf("r124 provenance = %s — mau jejak oa_src=derived_license (Q6)", r.Provenance)
 	}
 
 	// ── Resume: j1 complete → Skip; j4 tanpa baris → re-GET (jujur) ──

@@ -801,7 +801,8 @@ func deriveArticle(t *storage.CorpusTarget, rec OAIRecord, works CrossrefWorks,
 	// ==== 2 atribut C7 (doc 43 §6.x.8 D1) — turunan 0-GET dari bukti di atas.
 	// license_type: URL Crossref/OAI → teks rights → (tak ketemu) unknown
 	// jujur. oa_status: bukti per-artikel Crossref (embargo/free-to-read) dulu
-	// → pernyataan OAI → unknown (CC-saja TIDAK dianggap gratis — hybrid).
+	// → pernyataan OAI → turunan Q6 CC→free (10 Des 2026 — aturan lama
+	// "CC-saja bukan bukti gratis" diganti utk kasus unknown; lihat bawah).
 	licType := LicenseTypeOf(licURL, rec.Rights...)
 	oa, oaSrc := "", ""
 	if doi != "" && crHit {
@@ -817,6 +818,17 @@ func deriveArticle(t *storage.CorpusTarget, rec OAIRecord, works CrossrefWorks,
 	}
 	if oa == "" {
 		oa, oaSrc = OAUnknown, "unknown" // probe D3 — jangan ditebak
+	}
+
+	// ==== P1-7 / Q6 (review data C3 — approve user 10 Des 2026) ====
+	// Turunan CC→free: license_type tervalidasi sbg CC (whitelist storage —
+	// pola LicenseReuse) + TANPA sinyal akses lain (embargo/free-to-read
+	// Crossref & pernyataan OAI sudah kalah di atas → oa masih unknown di
+	// sini) → free dgn jejak oa_src=derived_license. ATURAN LAMA "CC-saja
+	// bukan bukti gratis (hybrid)" DIGANTI utk kasus unknown-saja (keputusan
+	// Q6 FINAL doc 47 §6) — bukti langsung TIDAK ditimpa.
+	if oa == OAUnknown && strings.HasPrefix(licType, "CC") {
+		oa, oaSrc = OAFree, "derived_license"
 	}
 
 	oaiRef := ""
