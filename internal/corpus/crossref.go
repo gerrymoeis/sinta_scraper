@@ -3,11 +3,12 @@ package corpus
 // ==== crossref.go — pelengkap Crossref pass 1 (doc 43 §5.3 butir 4 + §5.5
 // rules lisensi — spec approve 14 Okt; fase C3) ====
 //
-// 1 GET per jurnal: /journals/{issn}/works?rows=1000&select=DOI,license,
-// subject,abstract → index map[DOI] utk merge per artikel ber-DOI (license
-// primer utk ber-DOI; subject/abstract = pelengkap). CATATAN C6/G10: field
-// `free-to-read` TIDAK dipilih (route /journals/{issn}/works menolaknya —
-// 400) — parser tetap tangkap bila dikirim server.
+// 1 GET per jurnal: /journals/{issn}/works?rows=1000 (TANPA select —
+// review data C3 P1-2 approve 10 Des 2026: `reference-count` ditolak select
+// route ini /400 fakta probe → field penuh, 1 GET identik) → index
+// map[DOI] utk merge per artikel ber-DOI (license primer utk ber-DOI;
+// subject/abstract/author/counts = pelengkap P1). CATATAN C6/G10: bila
+// select dipakai kembali, field invalid = 400 silent.
 // ISSN kosong / status≠200 = skip jujur (OAI tetap primer — pola Gap-E
 // volume: OJS tanpa ISSN bukan kegagalan).
 
@@ -27,6 +28,12 @@ type CrossrefItem struct {
 	FreeToRead  bool     // free-to-read aktif (tanpa license → free_not_open)
 	Subject     []string // keyword pelengkap (chain TF-IDF bila author kosong)
 	Abstract    string   // pelengkap bila OAI kosong (JATS XML — strip ringan)
+	// P1-1/2 (review data C3 — 10 Des 2026): penulis "Given Family" +
+	// sitasi per artikel. Counts pointer: nil = field tak dikirim (jujur);
+	// 0 = angka nyata Crossref.
+	Authors        []string
+	CitationCount  *int64 // is-referenced-by-count
+	ReferenceCount *int64 // reference-count
 }
 
 // CrossrefWorks = hasil parse 1 response works (index per DOI).
@@ -54,6 +61,10 @@ func ParseCrossrefWorks(body []byte, now time.Time) (CrossrefWorks, error) {
 					StartDate string `json:"start-date"`
 				} `json:"free-to-read"`
 				Subject []string `json:"subject"`
+				// P1-1/2 (10 Des 2026): penulis + sitasi per artikel.
+				Author              []crAuthor `json:"author"`
+				ReferenceCount      *int       `json:"reference-count"`
+				IsReferencedByCount *int       `json:"is-referenced-by-count"`
 			} `json:"items"`
 		} `json:"message"`
 	}
@@ -66,7 +77,11 @@ func ParseCrossrefWorks(body []byte, now time.Time) (CrossrefWorks, error) {
 		if doi == "" {
 			continue
 		}
-		ci := CrossrefItem{DOI: doi, Subject: it.Subject, Abstract: stripJATS(it.Abstract)}
+		ci := CrossrefItem{DOI: doi, Subject: it.Subject, Abstract: stripJATS(it.Abstract),
+			Authors:        crAuthorNames(it.Author),
+			CitationCount:  intPtr64(it.IsReferencedByCount),
+			ReferenceCount: intPtr64(it.ReferenceCount),
+		}
 		for _, lic := range it.License {
 			if lic.URL == "" {
 				continue

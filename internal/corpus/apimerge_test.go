@@ -11,13 +11,15 @@ import (
 
 // TestCrossrefPrimeraURL — WAJIB sort=published&order=desc (vol terakhir
 // masuk rows=1000) + TANPA `language` (route /journals/{issn}/works
-// menolaknya dgn 400 validation-failure — fakta probe 27 Okt).
+// menolaknya dgn 400 validation-failure — fakta probe 27 Okt) + TANPA
+// `select` sama sekali (review data C3 P1-2 approve 10 Des 2026:
+// `reference-count` DITOLAK select route ini /400 fakta probe 10 Des →
+// field penuh utk author+counts; 1 GET identik).
 func TestCrossrefPrimeraURL(t *testing.T) {
 	u := crossrefPrimeraURL("23019468", "a@b.c")
 	for _, want := range []string{
 		"/journals/23019468/works", "rows=1000",
 		"sort=published", "order=desc",
-		"select=DOI,title,abstract,issued,volume,issue,URL,container-title,subject,license,publisher,page",
 		"mailto=a@b.c",
 	} {
 		if !strings.Contains(u, want) {
@@ -26,6 +28,9 @@ func TestCrossrefPrimeraURL(t *testing.T) {
 	}
 	if strings.Contains(u, "language") {
 		t.Errorf("URL memuat select language (400 utk route ini): %s", u)
+	}
+	if strings.Contains(u, "select=") {
+		t.Errorf("URL masih memuat select — P1-2 butuh reference-count yang ditolak select (400): %s", u)
 	}
 	if crossrefPrimeraURL("23019468", "") == u {
 		t.Error("mailto kosong harus menghasilkan URL berbeda (tanpa &mailto)")

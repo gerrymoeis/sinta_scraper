@@ -39,10 +39,13 @@ import (
 // crossrefPrimeraURL = 1 GET Crossref sbg sumber PRIMER: urut terbitan
 // TERBARU (sort=published&order=desc — menjamin volume terakhir masuk
 // rows=1000 utk jurnal besar; tanpa sort = urut relevansi → vol terakhir
-// bisa terlempar). select = field adapter + license (§5.5) — TANPA
-// `language` (tidak valid utk route ini → 400, fakta G10-variant 27 Okt).
+// bisa terlempar). TANPA `select` (review data C3 P1-2 — approve 10 Des
+// 2026): `reference-count` DITOLAK select route ini (400 — fakta probe;
+// `author`/`is-referenced-by-count` valid tapi tak berguna sebagian) →
+// ambil semua field (payload ~1,9×, 1 GET identik — #1 > #3). CATATAN G10
+// lama tetap berlaku utk kasus select: field invalid = 400 silent.
 func crossrefPrimeraURL(issn, mailto string) string {
-	u := fmt.Sprintf("https://api.crossref.org/journals/%s/works?rows=1000&sort=published&order=desc&select=DOI,title,abstract,issued,volume,issue,URL,container-title,subject,license,publisher,page",
+	u := fmt.Sprintf("https://api.crossref.org/journals/%s/works?rows=1000&sort=published&order=desc",
 		strings.TrimSpace(issn))
 	if mailto != "" {
 		u += "&mailto=" + strings.TrimSpace(mailto)
@@ -65,7 +68,8 @@ func doajArticlesURL(issn string) string {
 
 // ---- adapter Crossref → OAIRecord ----
 
-// crPrimeraEnv = envelope works?select=... (field adapter + license).
+// crPrimeraEnv = envelope works?sort=published (TANPA select — lihat
+// crossrefPrimeraURL; field penuh termasuk author + counts P1).
 type crPrimeraEnv struct {
 	Message struct {
 		TotalItems int `json:"total-results"`
@@ -85,8 +89,40 @@ type crPrimeraEnv struct {
 				URL string `json:"URL"`
 			} `json:"license"`
 			Publisher string `json:"publisher"`
+			// P1-1/2 (review data C3 — 10 Des 2026): penulis + sitasi.
+			Author              []crAuthor `json:"author"`
+			ReferenceCount      *int       `json:"reference-count"`
+			IsReferencedByCount *int       `json:"is-referenced-by-count"`
 		} `json:"items"`
 	} `json:"message"`
+}
+
+// crAuthor = 1 penulis dlm author[] Crossref (P1-1 — review data C3 G1).
+type crAuthor struct {
+	Given  string `json:"given"`
+	Family string `json:"family"`
+}
+
+// crAuthorNames = author[] → "Given Family" (kosong = skip — jujur).
+func crAuthorNames(auth []crAuthor) []string {
+	out := make([]string, 0, len(auth))
+	for _, a := range auth {
+		n := strings.TrimSpace(strings.TrimSpace(a.Given) + " " + strings.TrimSpace(a.Family))
+		if n != "" {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// intPtr64 = *int (JSON optional) → *int64 (kolom DB): nil → nil (jujur
+// "tak tersedia"); 0 → 0 (angka NYATA, bukan absen).
+func intPtr64(p *int) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := int64(*p)
+	return &v
 }
 
 // ParseCrossrefPrimera = body works → []OAIRecord (fungsi murni). Item
@@ -125,6 +161,11 @@ func ParseCrossrefPrimera(body []byte) ([]OAIRecord, error) {
 			Identifiers: ids,
 			Source:      crCitation(it.ContainerTitle, it.Volume, it.Issue),
 			Publishers:  pubSlice(it.Publisher),
+			// P1-1/2: penulis "Given Family" + sitasi (NULL bila tak ada —
+			// pointer dari JSON optional; 0 = angka nyata Crossref).
+			Creators:       crAuthorNames(it.Author),
+			CitationCount:  intPtr64(it.IsReferencedByCount),
+			ReferenceCount: intPtr64(it.ReferenceCount),
 		}
 		if a := stripJATS(it.Abstract); a != "" {
 			rec.Descriptions = []string{a}
@@ -221,6 +262,10 @@ type doajEnv struct {
 			Subject []struct {
 				Term string `json:"term"`
 			} `json:"subject"`
+			// P1-1 (10 Des 2026): penulis DOAJ (bibjson.author[].name).
+			Author []struct {
+				Name string `json:"name"`
+			} `json:"author"`
 			License struct {
 				Type string `json:"type"`
 				URL  string `json:"url"`
@@ -278,6 +323,12 @@ func ParseDOAJArticles(body []byte) ([]OAIRecord, error) {
 			Identifiers: ids,
 			Source:      crCitation([]string{b.Journal.Title}, b.Journal.Volume, b.Journal.Issue),
 			Publishers:  pubSlice(b.Journal.Title),
+		}
+		// P1-1: penulis DOAJ bila ada (10 artikel — 0 GET tambahan).
+		for _, a := range b.Author {
+			if n := strings.TrimSpace(a.Name); n != "" {
+				rec.Creators = append(rec.Creators, n)
+			}
 		}
 		if a := strings.TrimSpace(b.Abstract); a != "" {
 			rec.Descriptions = []string{a} // DOAJ = teks polos (tanpa JATS)

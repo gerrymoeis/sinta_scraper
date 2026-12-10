@@ -845,6 +845,59 @@ func deriveArticle(t *storage.CorpusTarget, rec OAIRecord, works CrossrefWorks,
 	}
 	prov, _ := json.Marshal(provMap)
 	vol, no := ParseCitationVol(rec.Source) // nullable jujur: 0 = gagal parse
+
+	// ==== P1-1/2/3 (review data C3 — approve 10 Des 2026) ====
+	// authors: Creators record (source=origin — oai dc:creator | crossref
+	// author[] primer | doaj bibjson) + crossref merge (source=crossref)
+	// bila origin BUKAN crossref — baris crossref sudah membawa authors
+	// sendiri (dobel sumber identik dihindari). SEMUA sumber disimpan (tak
+	// ada pemenang — pembaca pilih; jujur).
+	authors := make([]storage.AuthorRow, 0, len(rec.Creators)+4)
+	for _, n := range rec.Creators {
+		if n = strings.TrimSpace(n); n != "" {
+			authors = append(authors, storage.AuthorRow{Name: n, Source: origin})
+		}
+	}
+	if origin != storage.ArticleSourceCrossref && crHit {
+		for _, n := range crItem.Authors {
+			authors = append(authors, storage.AuthorRow{Name: n, Source: storage.ArticleSourceCrossref})
+		}
+	}
+	// subjects: rec.Subjects (source=origin) + crossref (source=crossref)
+	// — TERPISAH dari keywords_json (indeks TF-IDF) utk analisis; dedup
+	// per (source, kata) — writer menerima daftar unik.
+	subjects := make([]storage.SubjectRow, 0, len(rec.Subjects)+4)
+	seenSubj := map[string]bool{}
+	addSubj := func(term, src string) {
+		term = strings.TrimSpace(term)
+		if term == "" {
+			return
+		}
+		k := src + "\x00" + strings.ToLower(term)
+		if seenSubj[k] {
+			return
+		}
+		seenSubj[k] = true
+		subjects = append(subjects, storage.SubjectRow{Subject: term, Source: src})
+	}
+	for _, s := range rec.Subjects {
+		addSubj(s, origin)
+	}
+	if origin != storage.ArticleSourceCrossref && crHit {
+		for _, s := range crItem.Subject {
+			addSubj(s, storage.ArticleSourceCrossref)
+		}
+	}
+	// counts: adapter Crossref (primera → rec; merge works → crItem) — nil
+	// jujur bila sumber tak mengirim angka (bukan 0 palsu).
+	cc, rc := rec.CitationCount, rec.ReferenceCount
+	if cc == nil && crHit {
+		cc = crItem.CitationCount
+	}
+	if rc == nil && crHit {
+		rc = crItem.ReferenceCount
+	}
+
 	return storage.ArticleRow{
 		JournalID: t.ID, RecordID: rec.Identifier,
 		VolumeNo: vol, IssueNo: no,
@@ -857,17 +910,23 @@ func deriveArticle(t *storage.CorpusTarget, rec OAIRecord, works CrossrefWorks,
 		Source:     origin,
 		IsComplete: true,
 		Provenance: string(prov),
+		// P1-1/2/3: children + counts (storage REPLACE children saat upsert).
+		Authors:        authors,
+		Subjects:       subjects,
+		CitationCount:  cc,
+		ReferenceCount: rc,
 	}, true, ""
 }
 
 // crossrefWorksURL = 1 GET works per jurnal (rows=1000 — semua artikel utk
-// index DOI; polite via mailto; select = field korpus §5.3 butir 4).
-// TEMUAN G10 (smoke C6): `free-to-read` BUKAN select valid di route
-// /journals/{issn}/works → Crossref 400 validation-failure utk SEMUA jurnal
-// (lisensi Crossref gagal masuk senyap) — dibuang dari select; parser tetap
-// siap bila server mengirim field tsb (unit test crossref_test).
+// index DOI; polite via mailto). TANPA select (review data C3 P1-2 — approve
+// 10 Des 2026: `reference-count` ditolak select route /400 fakta probe →
+// field penuh utk author+counts P1; 1 GET identik, payload ~1,9×).
+// TEMUAN G10 (smoke C6) bila select dipakai kembali: `free-to-read` BUKAN
+// select valid di route /journals/{issn}/works → Crossref 400 validation-
+// failure utk SEMUA jurnal (lisensi Crossref gagal masuk senyap).
 func crossrefWorksURL(issn, mailto string) string {
-	u := fmt.Sprintf("https://api.crossref.org/journals/%s/works?rows=1000&select=DOI,license,subject,abstract",
+	u := fmt.Sprintf("https://api.crossref.org/journals/%s/works?rows=1000",
 		url.PathEscape(issn))
 	if mailto != "" {
 		u += "&mailto=" + url.QueryEscape(mailto)

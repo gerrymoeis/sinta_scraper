@@ -133,7 +133,7 @@ const crossrefJ1 = `{"status":"ok","message":{"total-results":2,"items":[
 const (
 	oaiJ1   = "https://j1.test/index.php/j1/oai?verb=ListRecords&metadataPrefix=oai_dc"
 	oaiJ1p2 = "https://j1.test/index.php/j1/oai?verb=ListRecords&resumptionToken=hal2"
-	crossJ1 = "https://api.crossref.org/journals/12345678/works?rows=1000&select=DOI,license,subject,abstract"
+	crossJ1 = "https://api.crossref.org/journals/12345678/works?rows=1000"
 	oaiJ3   = "https://j3.test/index.php/j3/oai?verb=ListRecords&metadataPrefix=oai_dc"
 	oaiJ4   = "https://j4.test/index.php/j4/oai?verb=ListRecords&metadataPrefix=oai_dc"
 )
@@ -830,8 +830,8 @@ func TestStageCorpusG17b(t *testing.T) {
 	const qList = "?verb=ListRecords&metadataPrefix=oai_dc" // pola fetchListRecords
 	const (
 		oaiJ6 = "https://j6.test/index.php/j6/oai" + qList
-		crJ5  = "https://api.crossref.org/journals/20875886/works?rows=1000&sort=published&order=desc&select=DOI,title,abstract,issued,volume,issue,URL,container-title,subject,license,publisher,page"
-		crJ6  = "https://api.crossref.org/journals/11112222/works?rows=1000&sort=published&order=desc&select=DOI,title,abstract,issued,volume,issue,URL,container-title,subject,license,publisher,page"
+		crJ5  = "https://api.crossref.org/journals/20875886/works?rows=1000&sort=published&order=desc"
+		crJ6  = "https://api.crossref.org/journals/11112222/works?rows=1000&sort=published&order=desc"
 	)
 	m := &mockGetter{}
 	m.set(crJ5, crossrefG17b, 200)

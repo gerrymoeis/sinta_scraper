@@ -25,12 +25,16 @@ type OAIRecord struct {
 	Subjects     []string // dc:subject — keyword AUTHOR (multi)
 	Descriptions []string // dc:description — abstrak (multi; id+en campur)
 	Dates        []string // dc:date (multi — yyyy / yyyy-mm-dd)
-	Identifiers  []string // dc:identifier — URL landing + DOI (multi)
-	Source       string   // dc:source — citation "…, Vol(12), Iss(1), Pg(…)"
-	Languages    []string // dc:language (multi)
-	Rights       []string // dc:rights — lisensi/hak cipta (multi)
-	Publishers   []string // dc:publisher
-	Types        []string // dc:type
+	// P1-2 (review data C3 — 10 Des 2026): sitasi per artikel — hanya
+	// adapter Crossref yang mengisi; NULL = sumber tak punya (jujur).
+	CitationCount  *int64   // is-referenced-by-count
+	ReferenceCount *int64   // reference-count
+	Identifiers    []string // dc:identifier — URL landing + DOI (multi)
+	Source         string   // dc:source — citation "…, Vol(12), Iss(1), Pg(…)"
+	Languages      []string // dc:language (multi)
+	Rights         []string // dc:rights — lisensi/hak cipta (multi)
+	Publishers     []string // dc:publisher
+	Types          []string // dc:type
 }
 
 type oaiEnvelope struct {
