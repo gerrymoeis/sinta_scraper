@@ -179,6 +179,11 @@ CREATE TABLE IF NOT EXISTS articles (
 	-- ARR hanya bila tertulis eksplisit). Kolom lama tetap utuh sbg arsip.
 	oa_status      TEXT NOT NULL DEFAULT 'unknown', -- free|paid|restricted|unknown
 	license_type   TEXT NOT NULL DEFAULT 'unknown', -- "CC BY-SA 4.0"|CC0|all_rights_reserved|unknown
+	-- P1-2 (review data C3 — approve user 10 Des 2026): sitasi per artikel
+	-- dari Crossref (is-referenced-by-count / reference-count). NULL = sumber
+	-- tak menyediakan (jujur) — OAI/DOAJ/landing tak punya angka ini.
+	citation_count  INTEGER,
+	reference_count INTEGER,
 	source         TEXT    NOT NULL,           -- oai|crossref|doaj|landing (C3b: API sbg primer bila OAI gagal)
 	is_complete    INTEGER NOT NULL DEFAULT 0, -- 1 = artikel terisi penuh utk scope vol
 	provenance     TEXT    NOT NULL DEFAULT '{}',
@@ -187,6 +192,29 @@ CREATE TABLE IF NOT EXISTS articles (
 );
 CREATE INDEX IF NOT EXISTS idx_articles_doi ON articles(doi);
 CREATE INDEX IF NOT EXISTS idx_articles_kw  ON articles(journal_id);
+
+-- 3.8b penulis & subject per artikel (P1-1/P1-3 — review data C3, approve
+-- user 10 Des 2026): multi per artikel dgn jejak sumber per baris (oai
+-- dc:creator | crossref author[] | doaj bibjson — SEMUA sumber disimpan,
+-- tak ada pemenang). pos = urutan 1-based per (journal,record,source);
+-- REPLACE penuh saat upsert (tak menumpuk). PK = kunci idempoten.
+CREATE TABLE IF NOT EXISTS article_authors (
+	journal_id INTEGER NOT NULL REFERENCES journals(id),
+	record_id  TEXT    NOT NULL,
+	source     TEXT    NOT NULL, -- oai|crossref|doaj|landing (whitelist writer)
+	pos        INTEGER NOT NULL, -- 1-based per source
+	name       TEXT    NOT NULL,
+	PRIMARY KEY (journal_id, record_id, source, pos)
+);
+-- subject bibliografis TERPISAH dari keywords_json (indeks TF-IDF) —
+-- provenance per baris utk analisis; PK cegah dup dalam 1 source.
+CREATE TABLE IF NOT EXISTS article_subjects (
+	journal_id INTEGER NOT NULL REFERENCES journals(id),
+	record_id  TEXT    NOT NULL,
+	source     TEXT    NOT NULL, -- oai (dc:subject) | crossref (subject[])
+	subject    TEXT    NOT NULL,
+	PRIMARY KEY (journal_id, record_id, source, subject)
+);
 
 -- 3.4 resume/state per-jurnal Tahap 2 (pola checkpoint terbukti).
 CREATE TABLE IF NOT EXISTS phase2_progress (
@@ -323,6 +351,16 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("gagal migrasi kolom oai_partial: %w", err)
 	}
 
+	// P1-1/2/3 (review data C3 — approve user 10 Des): 2 kolom counts ke
+	// `articles` — db kerja lama (freshC3) di-ALTER idempoten (baris lama =
+	// NULL jujur); db baru sudah punya lewat CREATE TABLE. 2 tabel children
+	// (article_authors/article_subjects) ikut skrip schema (CREATE IF NOT
+	// EXISTS) — db lama mendapatkannya saat Open juga.
+	if err := addP1MetaColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("gagal migrasi kolom meta P1 (counts): %w", err)
+	}
+
 	return &Store{db: db}, nil
 }
 
@@ -332,6 +370,32 @@ func addC7AttrColumns(db *sql.DB) error {
 	for _, deklarasi := range []string{
 		"oa_status TEXT NOT NULL DEFAULT 'unknown'",
 		"license_type TEXT NOT NULL DEFAULT 'unknown'",
+	} {
+		kolom := strings.Fields(deklarasi)[0]
+		var n int
+		if err := db.QueryRow(
+			`SELECT COUNT(*) FROM pragma_table_info('articles') WHERE name = ?`,
+			kolom,
+		).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE articles ADD COLUMN ` + deklarasi); err != nil {
+				return fmt.Errorf("ALTER articles.%s: %w", kolom, err)
+			}
+		}
+	}
+	return nil
+}
+
+// addP1MetaColumns menambah 2 kolom counts P1 ke `articles` bila belum ada
+// (migrasi ALTER idempoten — pola addC7AttrColumns; review data C3 P1-2,
+// approve user 10 Des 2026). Nullable TANPA DEFAULT → baris lama = NULL
+// (jujur: sumber tak menyediakan angka, bukan 0 palsu).
+func addP1MetaColumns(db *sql.DB) error {
+	for _, deklarasi := range []string{
+		"citation_count INTEGER",
+		"reference_count INTEGER",
 	} {
 		kolom := strings.Fields(deklarasi)[0]
 		var n int

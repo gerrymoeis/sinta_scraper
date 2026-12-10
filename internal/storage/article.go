@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // Fungsi stage `corpus` (doc 43 §5 — spec di-approve user 14 Okt):
@@ -70,6 +71,39 @@ func ValidOAStatus(s string) bool {
 	return s == OAFree || s == OAPaid || s == OARestricted || s == OAUnknown
 }
 
+// AuthorRow = 1 penulis artikel (P1-1 — review data C3 G1: "artikel tanpa
+// penulis"): urutan = index dlm slice per source (writer hitung pos 1-based);
+// source = jejak capture (oai dc:creator | crossref author[] | doaj bibjson).
+// SEMUA sumber tersimpan (tak ada pemenang — pembaca pilih; jujur).
+type AuthorRow struct {
+	Name   string
+	Source string // whitelist: oai|crossref|doaj|landing
+}
+
+// SubjectRow = 1 subject bibliografis per artikel (P1-3 — review data C3
+// G2/G4): TERPISAH dari keywords_json (indeks) — provenance per baris;
+// source = oai (dc:subject) | crossref (subject[]).
+type SubjectRow struct {
+	Subject string
+	Source  string // whitelist: oai|crossref|doaj|landing
+}
+
+// ValidMetaSource = whitelist source children meta P1 (pola whitelist
+// ArticleRow.Source — nilai liar DITOLAK sebelum menyentuh DB).
+func ValidMetaSource(s string) bool {
+	return s == ArticleSourceOAI || s == ArticleSourceCrossref ||
+		s == ArticleSourceDOAJ || s == ArticleSourceLand
+}
+
+// nilInt64 = pointer → argumen SQL: nil → NULL (jujur "tak tersedia"),
+// berisi → nilai (termasuk 0 nyata). Pola nilIfEmpty utk int64.
+func nilInt64(p *int64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
 // ArticleRow = input tulis 1 baris korpus artikel.
 type ArticleRow struct {
 	JournalID     int64
@@ -91,6 +125,13 @@ type ArticleRow struct {
 	Source        string // oai|crossref|doaj|landing
 	IsComplete    bool
 	Provenance    string // JSON object — "{}" bila kosong
+	// ==== P1-1/2/3 (review data C3 — approve user 10 Des 2026) ====
+	// children REPLACE penuh per (journal,record) saat upsert — rerun tak
+	// menumpuk; counts = NULL bila nil (sumber tak menyediakan — jujur).
+	Authors        []AuthorRow
+	Subjects       []SubjectRow
+	CitationCount  *int64 // is-referenced-by-count (Crossref) — NULL = tak tersedia
+	ReferenceCount *int64 // reference-count (Crossref) — NULL = tak tersedia
 }
 
 // UpsertArticle tulis 1 baris artikel (idempotent: rerun timpa penuh dgn
@@ -139,17 +180,44 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 	if !json.Valid([]byte(a.Provenance)) {
 		return fmt.Errorf("articles: provenance bukan JSON valid (journal %d rec %q)", a.JournalID, a.RecordID)
 	}
+	// P1: guard children & counts SEBELUM tx (pola whitelist di atas —
+	// nilai liar tak pernah menyentuh DB).
+	for _, au := range a.Authors {
+		if !ValidMetaSource(au.Source) {
+			return fmt.Errorf("articles: author source %q di luar whitelist oai|crossref|doaj|landing (journal %d rec %q)",
+				au.Source, a.JournalID, a.RecordID)
+		}
+	}
+	for _, su := range a.Subjects {
+		if !ValidMetaSource(su.Source) {
+			return fmt.Errorf("articles: subject source %q di luar whitelist oai|crossref|doaj|landing (journal %d rec %q)",
+				su.Source, a.JournalID, a.RecordID)
+		}
+	}
+	if a.CitationCount != nil && *a.CitationCount < 0 {
+		return fmt.Errorf("articles: citation_count %d negatif (journal %d rec %q)",
+			*a.CitationCount, a.JournalID, a.RecordID)
+	}
+	if a.ReferenceCount != nil && *a.ReferenceCount < 0 {
+		return fmt.Errorf("articles: reference_count %d negatif (journal %d rec %q)",
+			*a.ReferenceCount, a.JournalID, a.RecordID)
+	}
 	complete := 0
 	if a.IsComplete {
 		complete = 1
 	}
-	_, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("articles: begin journal %d rec %q: %w", a.JournalID, a.RecordID, err)
+	}
+	defer tx.Rollback() // no-op bila sudah commit — pola tx idempoten
+	_, err = tx.Exec(`
 		INSERT INTO articles
 			(journal_id, record_id, volume_no, issue_no, year, title, doi,
 			 article_url, abstract_id, abstract_en, language, keywords_json,
 			 license_status, license_url, oa_status, license_type, source,
-			 is_complete, provenance, retrieved_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 is_complete, provenance, retrieved_at, citation_count, reference_count)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(journal_id, record_id) DO UPDATE SET
 			volume_no = excluded.volume_no,
 			issue_no = excluded.issue_no,
@@ -168,16 +236,67 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 			source = excluded.source,
 			is_complete = excluded.is_complete,
 			provenance = excluded.provenance,
-			retrieved_at = excluded.retrieved_at`,
+			retrieved_at = excluded.retrieved_at,
+			citation_count = excluded.citation_count,
+			reference_count = excluded.reference_count`,
 		a.JournalID, a.RecordID, intOrZero(a.VolumeNo), intOrZero(a.IssueNo),
 		intOrZero(a.Year), a.Title, nilIfEmpty(a.DOI), a.ArticleURL,
 		nilIfEmpty(a.AbstractID), nilIfEmpty(a.AbstractEN), a.Language,
 		a.KeywordsJSON, a.LicenseStatus, nilIfEmpty(a.LicenseURL),
 		a.OAStatus, a.LicenseType,
 		a.Source, complete, a.Provenance, nowUTC(),
+		nilInt64(a.CitationCount), nilInt64(a.ReferenceCount),
 	)
 	if err != nil {
 		return fmt.Errorf("articles: tulis journal %d rec %q: %w", a.JournalID, a.RecordID, err)
+	}
+	// P1 children: REPLACE penuh per record (DELETE lalu INSERT — rerun tak
+	// menumpuk; pos authors = urutan per source 1-based; subject dedup per
+	// (source, kata) — PK mencegah dobel).
+	if _, err := tx.Exec(
+		`DELETE FROM article_authors WHERE journal_id = ? AND record_id = ?`,
+		a.JournalID, a.RecordID); err != nil {
+		return fmt.Errorf("articles: hapus authors lama journal %d rec %q: %w", a.JournalID, a.RecordID, err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM article_subjects WHERE journal_id = ? AND record_id = ?`,
+		a.JournalID, a.RecordID); err != nil {
+		return fmt.Errorf("articles: hapus subjects lama journal %d rec %q: %w", a.JournalID, a.RecordID, err)
+	}
+	posPerSource := map[string]int{}
+	for _, au := range a.Authors {
+		name := strings.TrimSpace(au.Name)
+		if name == "" {
+			continue // penulis kosong = tak layak baris (jujur)
+		}
+		posPerSource[au.Source]++
+		if _, err := tx.Exec(
+			`INSERT INTO article_authors (journal_id, record_id, source, pos, name)
+			 VALUES (?, ?, ?, ?, ?)`,
+			a.JournalID, a.RecordID, au.Source, posPerSource[au.Source], name); err != nil {
+			return fmt.Errorf("articles: tulis author journal %d rec %q: %w", a.JournalID, a.RecordID, err)
+		}
+	}
+	seenSubj := map[string]bool{}
+	for _, su := range a.Subjects {
+		term := strings.TrimSpace(su.Subject)
+		if term == "" {
+			continue
+		}
+		key := su.Source + "\x00" + strings.ToLower(term)
+		if seenSubj[key] {
+			continue // dup persis dalam 1 source = baris sama (PK) — skip
+		}
+		seenSubj[key] = true
+		if _, err := tx.Exec(
+			`INSERT INTO article_subjects (journal_id, record_id, source, subject)
+			 VALUES (?, ?, ?, ?)`,
+			a.JournalID, a.RecordID, su.Source, term); err != nil {
+			return fmt.Errorf("articles: tulis subject journal %d rec %q: %w", a.JournalID, a.RecordID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("articles: commit journal %d rec %q: %w", a.JournalID, a.RecordID, err)
 	}
 	return nil
 }

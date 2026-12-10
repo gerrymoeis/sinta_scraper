@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"database/sql"
 	"path/filepath"
 	"sinta-scraper/internal/sinta"
 	"testing"
@@ -263,6 +264,232 @@ func TestAllArticles(t *testing.T) {
 		if all[i].JournalID != w.jid || all[i].RecordID != w.rid {
 			t.Errorf("urutan[%d] = j%d/%s — mau j%d/%s", i, all[i].JournalID, all[i].RecordID, w.jid, w.rid)
 		}
+	}
+}
+
+// TestUpsertArticleMetaP1 — P1-1/2/3 (review data C3, approve user 10 Des
+// 2026): children article_authors / article_subjects (REPLACE penuh per
+// record — rerun tak menumpuk) + kolom citation_count/reference_count
+// (NULL = sumber tak menyediakan — jujur; negatif DITOLAK).
+func TestUpsertArticleMetaP1(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedArticleJournal(t, st, 1)
+
+	row := fullArticleRow(1)
+	cc, rc := int64(7), int64(42)
+	row.CitationCount, row.ReferenceCount = &cc, &rc
+	row.Authors = []AuthorRow{
+		{Name: "Budi Santoso", Source: ArticleSourceOAI},
+		{Name: "Siti Aminah", Source: ArticleSourceOAI},
+		{Name: "Vynna Indriyana", Source: ArticleSourceCrossref},
+	}
+	row.Subjects = []SubjectRow{
+		{Subject: "Public Health", Source: ArticleSourceCrossref},
+		{Subject: "Kesehatan Masyarakat", Source: ArticleSourceOAI},
+	}
+	if err := st.UpsertArticle(row); err != nil {
+		t.Fatalf("insert dgn meta P1: %v", err)
+	}
+
+	// counts roundtrip (Articles() belum baca kolom ini — query langsung).
+	var cg, rg sql.NullInt64
+	if err := st.db.QueryRow(
+		`SELECT citation_count, reference_count FROM articles
+		 WHERE journal_id = 1 AND record_id = ?`, row.RecordID,
+	).Scan(&cg, &rg); err != nil {
+		t.Fatalf("baca counts: %v", err)
+	}
+	if !cg.Valid || cg.Int64 != 7 || !rg.Valid || rg.Int64 != 42 {
+		t.Errorf("counts = %v/%v — mau 7/42", cg, rg)
+	}
+
+	// authors: 3 baris — pos per source (oai 1..2 · crossref 1).
+	type auth struct {
+		pos  int
+		name string
+		src  string
+	}
+	var got []auth
+	rows, err := st.db.Query(
+		`SELECT pos, name, source FROM article_authors
+		 WHERE journal_id = 1 AND record_id = ? ORDER BY source, pos`, row.RecordID)
+	if err != nil {
+		t.Fatalf("query authors: %v", err)
+	}
+	for rows.Next() {
+		var a auth
+		if err := rows.Scan(&a.pos, &a.name, &a.src); err != nil {
+			rows.Close()
+			t.Fatalf("scan author: %v", err)
+		}
+		got = append(got, a)
+	}
+	rows.Close()
+	wantAuth := []auth{
+		{1, "Vynna Indriyana", ArticleSourceCrossref},
+		{1, "Budi Santoso", ArticleSourceOAI},
+		{2, "Siti Aminah", ArticleSourceOAI},
+	}
+	if len(got) != len(wantAuth) {
+		t.Fatalf("authors = %d baris — mau %d (%+v)", len(got), len(wantAuth), got)
+	}
+	for i, w := range wantAuth {
+		if got[i] != w {
+			t.Errorf("author[%d] = %+v — mau %+v", i, got[i], w)
+		}
+	}
+
+	// subjects: 2 baris (PK cegah dup per source).
+	var nSubj int
+	if err := st.db.QueryRow(
+		`SELECT COUNT(*) FROM article_subjects WHERE journal_id = 1 AND record_id = ?`,
+		row.RecordID).Scan(&nSubj); err != nil {
+		t.Fatalf("query subjects: %v", err)
+	}
+	if nSubj != 2 {
+		t.Errorf("subjects = %d — mau 2", nSubj)
+	}
+
+	// Rerun dgn meta lebih pendek/kosong → REPLACE penuh (tak menumpuk) +
+	// counts NULL (sumber tak menyediakan — jujur).
+	row.Authors = []AuthorRow{{Name: "Satu Saja", Source: ArticleSourceOAI}}
+	row.Subjects = nil
+	row.CitationCount, row.ReferenceCount = nil, nil
+	if err := st.UpsertArticle(row); err != nil {
+		t.Fatalf("rerun meta: %v", err)
+	}
+	var nAuth int
+	if err := st.db.QueryRow(
+		`SELECT COUNT(*) FROM article_authors WHERE journal_id = 1 AND record_id = ?`,
+		row.RecordID).Scan(&nAuth); err != nil {
+		t.Fatalf("query authors rerun: %v", err)
+	}
+	if nAuth != 1 {
+		t.Errorf("authors rerun = %d — mau 1 (replace penuh)", nAuth)
+	}
+	if err := st.db.QueryRow(
+		`SELECT COUNT(*) FROM article_subjects WHERE journal_id = 1 AND record_id = ?`,
+		row.RecordID).Scan(&nSubj); err != nil {
+		t.Fatalf("query subjects rerun: %v", err)
+	}
+	if nSubj != 0 {
+		t.Errorf("subjects rerun = %d — mau 0 (nil → hapus)", nSubj)
+	}
+	if err := st.db.QueryRow(
+		`SELECT citation_count, reference_count FROM articles
+		 WHERE journal_id = 1 AND record_id = ?`, row.RecordID,
+	).Scan(&cg, &rg); err != nil {
+		t.Fatalf("baca counts rerun: %v", err)
+	}
+	if cg.Valid || rg.Valid {
+		t.Errorf("counts rerun = %v/%v — mau NULL/NULL", cg, rg)
+	}
+
+	// Guard: source child di luar whitelist DITOLAK.
+	bad := fullArticleRow(1)
+	bad.RecordID = "rec-bad"
+	bad.Authors = []AuthorRow{{Name: "X", Source: "scraping"}}
+	if err := st.UpsertArticle(bad); err == nil {
+		t.Error("author source 'scraping' harusnya DITOLAK (whitelist oai|crossref|doaj|landing)")
+	}
+	// Guard: counts negatif DITOLAK.
+	neg := int64(-1)
+	bad.Authors = nil
+	bad.CitationCount = &neg
+	if err := st.UpsertArticle(bad); err == nil {
+		t.Error("citation_count -1 harusnya DITOLAK")
+	}
+}
+
+// TestMigrasiMetaP1 — db "lama" (sebelum P1, tanpa kolom counts & tanpa 2
+// tabel children) → Open menambahkannya (ALTER idempoten + CREATE IF NOT
+// EXISTS); baris lama counts = NULL jujur; children tetap utuh.
+func TestMigrasiMetaP1(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "p1meta.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	metaAda := func(st *Store) (cc, rc, at, stj bool) {
+		t.Helper()
+		var n int
+		for _, c := range []struct {
+			tabel, kolom string
+			*bool
+		}{
+			{"articles", "citation_count", &cc},
+			{"articles", "reference_count", &rc},
+			{"article_authors", "", &at},
+			{"article_subjects", "", &stj},
+		} {
+			var err error
+			if c.kolom == "" {
+				err = st.db.QueryRow(
+					`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`,
+					c.tabel).Scan(&n)
+			} else {
+				err = st.db.QueryRow(
+					`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`,
+					c.tabel, c.kolom).Scan(&n)
+			}
+			if err != nil {
+				t.Fatalf("cek %s.%s: %v", c.tabel, c.kolom, err)
+			}
+			*c.bool = n > 0
+		}
+		return cc, rc, at, stj
+	}
+	if cc, rc, at, stj := metaAda(st); !cc || !rc || !at || !stj {
+		t.Fatalf("db baru harus sudah punya meta P1: cc=%v rc=%v authors=%v subjects=%v", cc, rc, at, stj)
+	}
+	// Simulasi db pra-P1: buang 2 kolom counts (tabel children tak ada di db
+	// lama — CREATE IF NOT EXISTS di skrip schema yang menambahkannya).
+	seedArticleJournal(t, st, 1)
+	row := fullArticleRow(1)
+	if err := st.UpsertArticle(row); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	for _, col := range []string{"citation_count", "reference_count"} {
+		if _, err := st.db.Exec(`ALTER TABLE articles DROP COLUMN ` + col); err != nil {
+			t.Fatalf("drop %s: %v", col, err)
+		}
+	}
+	if _, err := st.db.Exec(`DROP TABLE article_authors`); err != nil {
+		t.Fatalf("drop article_authors: %v", err)
+	}
+	if _, err := st.db.Exec(`DROP TABLE article_subjects`); err != nil {
+		t.Fatalf("drop article_subjects: %v", err)
+	}
+	st.Close()
+
+	// Open kedua (migrasi P1): kolom + tabel kembali; baris lama NULL jujur.
+	st2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open kedua (migrasi P1): %v", err)
+	}
+	defer st2.Close()
+	if cc, rc, at, stj := metaAda(st2); !cc || !rc || !at || !stj {
+		t.Fatalf("migrasi P1 gagal: cc=%v rc=%v authors=%v subjects=%v", cc, rc, at, stj)
+	}
+	var cg, rg sql.NullInt64
+	if err := st2.db.QueryRow(
+		`SELECT citation_count, reference_count FROM articles
+		 WHERE journal_id = 1 AND record_id = ?`, row.RecordID).Scan(&cg, &rg); err != nil {
+		t.Fatalf("baca baris lama: %v", err)
+	}
+	if cg.Valid || rg.Valid {
+		t.Errorf("baris pra-P1 = %v/%v — mau NULL/NULL jujur", cg, rg)
+	}
+	// Idempoten: Open ketiga tanpa error.
+	st2.Close()
+	if st3, err := Open(path); err != nil {
+		t.Errorf("Open ketiga (idempoten): %v", err)
+	} else {
+		st3.Close()
 	}
 }
 
