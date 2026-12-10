@@ -98,6 +98,24 @@ func TestParseTOC(t *testing.T) {
 	}
 }
 
+// ---- ParseTOC — P1-4 fix 10 Des 2026: hitung ID UNIK per artikel ----
+// Review G3: platform (iaescore) pasang 2 anchor per artikel di TOC (judul +
+// PDF lanjutan /id/xxx) → dedup URL-mentah = hitung 2× (rasio article_count
+// ke nyata 0,00×–3,00×, akar 2,00×). Kunci = digit setelah article/view/.
+func TestParseTOC_AnchorGandaPerArtikel(t *testing.T) {
+	html := `
+ <a href="https://j.example.org/index.php/x/article/view/201">Judul</a>
+ <a href="https://j.example.org/index.php/x/article/view/201/9001">PDF</a>
+ <a href="https://j.example.org/index.php/x/article/view/201/9002?download=1">PDF2</a>
+ <a href="https://j.example.org/index.php/x/article/view/202">Artikel-2</a>
+ <a href="https://j.example.org/index.php/x/article/view/202#top">Artikel-2-frag</a>`
+	got := ParseTOC(html)
+	if got.ArticleCount != 2 {
+		t.Errorf("articles = %d, mau 2 (ID unik 201+202 — anchor ganda judul/PDF tak boleh dobel), HTML=%s",
+			got.ArticleCount, html)
+	}
+}
+
 // ---- Compute: gap-A (anchor chain j185-case) ----
 
 func TestComputeGapA_AnchorChainJ185(t *testing.T) {

@@ -228,6 +228,12 @@ func ParseCrossref(body string) CrossrefData {
 // ParseTOC mengekstrak vol/no + jumlah artikel unik dari halaman TOC/issue
 // OJS (parser longgar P4-repair: teks Vol X No Y dari title/h1/h2; artikel =
 // href article/view unik — pola teruji 10/10 probep4b).
+// P1-4 fix (approve 10 Des 2026 — review G3): kunci dedup = ID UNIK digit
+// setelah `article/view/` — platform (iaescore) memasang 2 anchor per artikel
+// (judul + PDF lanjutan /id/xxx) sehingga dedup URL-mentah menghitung 2×
+// (rasio article_count ke nyata 0,00×–3,00×, akar 2,00×). href tanpa pola ID
+// (theme beda) → fallback URL mentah strip fragment/query (jujur, perilaku
+// lama).
 func ParseTOC(body string) TOCIssue {
 	var out TOCIssue
 	text := stripHTML(body)
@@ -239,6 +245,9 @@ func ParseTOC(body string) TOCIssue {
 		if i := strings.IndexAny(k, "#?"); i >= 0 {
 			k = k[:i] // strip fragment/query utk kunci dedup
 		}
+		if id := reArticleID.FindStringSubmatch(k); id != nil {
+			k = "id:" + id[1] // ID unik — anchor ganda jadi 1 artikel
+		}
 		if !seen[k] {
 			seen[k] = true
 			out.ArticleCount++
@@ -248,6 +257,10 @@ func ParseTOC(body string) TOCIssue {
 }
 
 var reTOCArticle = regexp.MustCompile(`(?i)href="([^"]*article/view/\d+[^"]*)"`)
+
+// reArticleID = digit setelah article/view/ (kunci unik P1-4 — di dalam URL
+// yang SUDAH lewat reTOCArticle, jadi selalu match utk theme standar OJS).
+var reArticleID = regexp.MustCompile(`article/view/(\d+)`)
 
 // ---- helper ----
 
