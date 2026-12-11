@@ -67,6 +67,11 @@ func ParseIssueArticles(body, issueURL string) []TOCArticle {
 	var out []TOCArticle
 	for _, m := range reTOCArticleAnchor.FindAllStringSubmatch(body, -1) {
 		href, rawTitle := m[1], m[2]
+		// Trim — fakta j492 (al-ahkam) 11 Des 2026: href "  https://…" (2
+		// spasi) → url.Parse gagal ("first path segment … colon") →
+		// resolveTOCURL balikkan ref mentah → article_url cacat (85 baris
+		// DB; 85 GET abstract pass-5 GAGAL parse tanpa jaringan).
+		href = strings.TrimSpace(href)
 		idm := reArticlePathID.FindStringSubmatch(href)
 		if idm == nil {
 			continue // bukan link artikel (nav, issue lain, doi, dst)

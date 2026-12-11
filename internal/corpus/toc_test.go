@@ -271,6 +271,30 @@ func TestTOCHarvestScopeKosong(t *testing.T) {
 
 // TestVerifyTOCHarvest — gerbang verifikasi: hanya under=0+gagal=0+
 // err=0+tanpa-stop = VERIFIED.
+// TestParseIssueArticlesHrefSpasi — fakta j492 (al-ahkam) 11 Des 2026:
+// href TOC ber-prefix spasi ("  https://…") → url.Parse(ref) GAGAL
+// ("first path segment in URL cannot contain colon") → resolveTOCURL
+// mengembalikan ref mentah → article_url cacat (85 baris di DB; 85 GET
+// abstract pass-5 gagal parse tanpa menyentuh jaringan). Fix: trim href
+// sebelum resolve (akar — cegah insert cacat berikutnya).
+func TestParseIssueArticlesHrefSpasi(t *testing.T) {
+	body := `<a href="  https://j.example.org/index.php/x/article/view/777">Judul Artikel Spasi</a>` +
+		`<a href="https://j.example.org/index.php/x/article/view/778">Artikel Bersih</a>`
+	got := ParseIssueArticles(body, "https://j.example.org/index.php/x/issue/view/9")
+	if len(got) != 2 {
+		t.Fatalf("jumlah artikel = %d — mau 2", len(got))
+	}
+	if got[0].ID != 777 {
+		t.Errorf("ID[0] = %d — mau 777 (id terbaca walau href berspasi)", got[0].ID)
+	}
+	if got[0].URL != "https://j.example.org/index.php/x/article/view/777" {
+		t.Errorf("URL[0] = %q — mau bersih tanpa spasi prefix (fakta j492)", got[0].URL)
+	}
+	if got[1].URL != "https://j.example.org/index.php/x/article/view/778" {
+		t.Errorf("URL[1] = %q — mau absolut normal", got[1].URL)
+	}
+}
+
 func TestVerifyTOCHarvest(t *testing.T) {
 	cases := []struct {
 		name     string

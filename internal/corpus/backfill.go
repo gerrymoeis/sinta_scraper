@@ -176,6 +176,11 @@ type abHasil struct {
 // abstractOne = GET + ekstrak + bahasa + tulis SATU baris kandidat.
 func abstractOne(cfg StageConfig, store *storage.Store, t storage.AbstractTarget, logf func(string, ...any)) abHasil {
 	var h abHasil
+	// Trim — fakta j492 11 Des 2026: 85 article_url "  https://…" sudah
+	// tersimpan (akar kini di-trim saat insert TOC) dan insert idempoten
+	// TAK pernah menimpa URL lama → fetch wajib tahan URL berspasi.
+	// t by-value → trim lokal aman; log ikut menampilkan URL bersih.
+	t.ArticleURL = strings.TrimSpace(t.ArticleURL)
 	body, st, _, err := getRetry(cfg, t.ArticleURL, "")
 	h.get = 1
 	switch {

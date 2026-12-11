@@ -276,6 +276,53 @@ func TestRunAbstractBackfillGagal(t *testing.T) {
 // SolverMode aktif → solver (tls-client + BrowserSolve) menang → isi; solver
 // gagal → Gagal jujur + Verified=false. Jalur normal 200 tetap tanpa solver
 // (gate E7g di getRetry — bukan urusan stage ini).
+// TestRunAbstractBackfillURLSpasi — fakta j492 11 Des 2026: 85 baris
+// article_url ber-prefix "  " (2 spasi) → url.Parse gagal ("first path
+// segment … colon") → 85 GET pass-5 GAGAL parse tanpa jaringan. Fix:
+// trim di abstractOne SEBELUM getRetry (pertahanan utk data lama — insert
+// TOC idempoten tak pernah menimpa URL tersimpan, jadi 85 baris lama wajib
+// bisa di-fetch apa adanya).
+func TestRunAbstractBackfillURLSpasi(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "spasi.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.UpsertJournals([]sinta.Journal{{ID: 1, Name: "Jurnal Uji", SintaRank: 1, SourcePage: 1}}); err != nil {
+		t.Fatalf("UpsertJournals: %v", err)
+	}
+	if err := st.UpsertArticle(storage.ArticleRow{
+		JournalID: 1, RecordID: "sp1", Title: "Artikel URL Berspasi",
+		ArticleURL: "  https://j.test/spasi1", Language: LanguageUnknown,
+		KeywordsJSON: "[]", LicenseStatus: LicenseUnknown,
+		Source: storage.ArticleSourceToc, IsComplete: true,
+	}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	g := &mockGetter{}
+	g.set("https://j.test/spasi1",
+		page("Artikel URL Berspasi - Jurnal", `<meta name="citation_abstract" content="`+absENFix+`">`), 200)
+	rep, err := RunAbstractBackfill(st, StageConfig{Client: &syncGetter{g: g}, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if rep.Filled != 1 || rep.NotFound != 0 || !rep.Verified {
+		t.Errorf("filled/notfound/verified = %d/%d/%v — mau 1/0/true (URL di-trim sebelum GET)",
+			rep.Filled, rep.NotFound, rep.Verified)
+	}
+	if n := g.hits["https://j.test/spasi1"]; n != 1 {
+		t.Errorf("hits URL bersih = %d — mau 1 (GET memakai URL hasil trim)", n)
+	}
+	if n := g.hits["  https://j.test/spasi1"]; n != 0 {
+		t.Errorf("hits URL berspasi = %d — mau 0 (tak pernah GET membawa spasi)", n)
+	}
+	got, err := st.Articles(1)
+	if err != nil || len(got) != 1 || got[0].AbstractEN != absENFix {
+		t.Errorf("DB = %d/en=%q — mau abstrak terisi lewat URL bersih",
+			len(got), truncate(got[0].AbstractEN, 40))
+	}
+}
+
 func TestRunAbstractBackfillSolver403(t *testing.T) {
 	seed := func(t *testing.T, url string) *storage.Store {
 		t.Helper()
