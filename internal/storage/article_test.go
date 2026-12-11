@@ -161,6 +161,57 @@ func TestUpdateArticleKeywords(t *testing.T) {
 	}
 }
 
+// TestUpdateArticleAbstract — A5 backfill (doc 47 §7): isi abstrak HANYA
+// bila kedua kolom masih NULL (guard di WHERE — tak pernah menimpa data
+// sumber; rerun idempoten) + guard tepat SATU kolom terisi.
+func TestUpdateArticleAbstract(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "abs.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedArticleJournal(t, st, 1)
+
+	row := fullArticleRow(1)
+	row.AbstractID, row.AbstractEN = "", "" // kandidat backfill: kedua NULL
+	if err := st.UpsertArticle(row); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	// 1. isi kolom en → 1 baris kena.
+	n, err := st.UpdateArticleAbstract(1, "", "This study presents a novel method for lattice design.")
+	if err != nil || n != 1 {
+		t.Fatalf("fill en = %d/%v — mau 1 baris tanpa error", n, err)
+	}
+	got, _ := st.Articles(1)
+	if len(got) != 1 || got[0].AbstractEN == "" || got[0].AbstractID != "" {
+		t.Fatalf("isi baris = %+v — mau abstract_en terisi, abstract_id tetap NULL", got)
+	}
+
+	// 2. rerun (baris sudah terisi) → 0 baris, nilai LAMA tak tertimpa.
+	n, err = st.UpdateArticleAbstract(1, "Abstrak lama yang tak boleh ditimpa.", "")
+	if err != nil || n != 0 {
+		t.Errorf("rerun = %d/%v — mau 0 baris (guard NULL, idempoten)", n, err)
+	}
+	got, _ = st.Articles(1)
+	if got[0].AbstractEN != "This study presents a novel method for lattice design." {
+		t.Errorf("abstract_en = %q — tak boleh tertimpa", got[0].AbstractEN)
+	}
+
+	// 3. guard: nol kolom / dua kolom → DITOLAK sebelum menyentuh DB.
+	if _, err := st.UpdateArticleAbstract(1, "", ""); err == nil {
+		t.Error("dua kolom kosong harusnya DITOLAK")
+	}
+	if _, err := st.UpdateArticleAbstract(1, "id", "en"); err == nil {
+		t.Error("dua kolom terisi harusnya DITOLAK")
+	}
+
+	// 4. id tak ada → 0 baris, bukan error (jujur — caller menghitung).
+	if n, err := st.UpdateArticleAbstract(9999, "", "teks"); err != nil || n != 0 {
+		t.Errorf("id hilang = %d/%v — mau 0 baris tanpa error", n, err)
+	}
+}
+
 // TestMigrasiKolomAtributC7 — db "lama" (sebelum C7, tanpa 2 kolom atribut)
 // → Open menambahkannya lewat ALTER dgn DEFAULT 'unknown' (jujur utk baris
 // lama), Open ulang idempoten (doc 43 §6.x.8 tahap D1).

@@ -224,7 +224,7 @@ func main() {
 	// lupa volume+corpus → store=nil → panic saat stage tsb dijalankan sendiri.
 	var store *storage.Store
 	if stagesInclude(*stages, "sinta") || stagesInclude(*stages, "garuda") || stagesInclude(*stages, "ojs") ||
-		stagesInclude(*stages, "volume") || stagesInclude(*stages, "corpus") {
+		stagesInclude(*stages, "volume") || stagesInclude(*stages, "corpus") || stagesInclude(*stages, "abstract") {
 		s, err := storage.Open(*dbPath)
 		if err != nil {
 			log.Fatalf("GAGAL: buka db: %v", err)
@@ -557,6 +557,72 @@ func main() {
 	} else {
 		log.Println("stage corpus tidak diminta (-stages), dilewati")
 	}
+
+	// ── Stage abstract (A5 — doc 47 §7): backfill abstrak dari landing ──
+	// URUTAN WAJIB: SETELAH corpus — upsert corpus menimpa abstract ke NULL
+	// (UpsertArticle: abstract_id = excluded.abstract_id) → kandidat A5 hilang
+	// bila stage ini jalan sebelum pass corpus.
+	if stagesInclude(*stages, "abstract") && !stopflag.Stopped() {
+		log.Printf("stage abstract: backfill abstrak dari landing (A5) — kandidat = abstract NULL + punya URL + non-oai")
+		aStart := time.Now()
+		ag := garuda.NewClient("abstract", *userAgent, *minDelay, *maxDelay)
+		abRes, abErr := corpus.RunAbstractBackfill(store, corpus.StageConfig{
+			Client:     ag,
+			Solver:     ag,       // mirror corpus (E7g: aktif hanya bila SolverMode)
+			Workers:    *workers, // pool per-baris — laju tetap dijaga limiter per-host di client
+			RetryDelay: 2 * time.Second,
+			Logf:       log.Printf,
+		})
+		log.Printf("stage abstract durasi: %.1fs", time.Since(aStart).Seconds())
+		switch {
+		case abErr != nil:
+			log.Printf("stage abstract GAGAL: %v", abErr)
+			if stageErr == nil {
+				stageErr = abErr
+			}
+		case stopflag.Stopped() && !abRes.Verified:
+			log.Printf("stage abstract DIHENTIKAN (stop diminta): %s", abRes.VerifyMsg)
+		case !abRes.Verified:
+			log.Printf("stage abstract BELUM LENGKAP: %s", abRes.VerifyMsg)
+			log.Printf("resume: kandidat idempoten (yang sudah terisi tak diulang) — jalankan: %s",
+				resumeCommand(os.Args, *dbPath))
+			if stageErr == nil {
+				stageErr = fmt.Errorf("stage abstract belum lengkap: %s", abRes.VerifyMsg)
+			}
+		}
+		if abRes != nil {
+			log.Printf("[RINGKASAN] abstract: target=%d filled=%d sudah_terisi=%d kosong=%d lang_unknown=%d not_found=%d gagal=%d get=%d",
+				abRes.Target, abRes.Filled, abRes.SudahTerisi, abRes.Kosong, abRes.LangUnknown, abRes.NotFound, abRes.Gagal, abRes.GET)
+			log.Printf("[RINGKASAN] abstract: verifikasi %s", abRes.VerifyMsg)
+		}
+		// ── Pass 2 otomatis (dokumen TF-IDF bertambah bila ada isi baru — 0 GET) ──
+		if abErr == nil && abRes != nil && abRes.Filled > 0 && !stopflag.Stopped() {
+			tfStart := time.Now()
+			tfidfRes, tfErr := corpus.RunTFIDF(store, corpus.DefaultKeywordsDir, log.Printf)
+			log.Printf("stage abstract pass2 durasi: %.1fs", time.Since(tfStart).Seconds())
+			switch {
+			case tfErr != nil:
+				log.Printf("stage abstract pass2 GAGAL: %v", tfErr)
+				if stageErr == nil {
+					stageErr = tfErr
+				}
+			case stopflag.Stopped() && !tfidfRes.Verified:
+				log.Printf("stage abstract pass2 DIHENTIKAN (stop diminta): %s", tfidfRes.VerifyMsg)
+			case !tfidfRes.Verified:
+				log.Printf("stage abstract pass2 BELUM LENGKAP: %s", tfidfRes.VerifyMsg)
+				if stageErr == nil {
+					stageErr = fmt.Errorf("stage abstract pass2 belum lengkap: %s", tfidfRes.VerifyMsg)
+				}
+			}
+			if tfidfRes != nil {
+				log.Printf("[RINGKASAN] tfidf   : docs=%d kandidat=%d tagged=%d no_signal=%d snapshot=v%d reused=%v",
+					tfidfRes.Docs, tfidfRes.Candidates, tfidfRes.Tagged, tfidfRes.NoSignal,
+					tfidfRes.SnapshotVersion, tfidfRes.SnapshotReused)
+			}
+		}
+	} else if stagesInclude(*stages, "abstract") {
+		log.Println("stage abstract dilewati — stop diminta")
+	}
 	if stagesInclude(*stages, "pdf") {
 		log.Println("[info] stage pdf = DIBATALKAN (keputusan user 14 Okt 2026: ABORT full-text — doc 43 §1; slot fakenya dialihkan ke keyword extraction, sudah tuntas) — tidak dijalankan: tanpa GET, tanpa data baru")
 	}
@@ -754,12 +820,12 @@ func validStages(v string) error {
 	if v == "all" {
 		return nil
 	}
-	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "pdf": true}
+	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "pdf": true}
 	seen := map[string]bool{}
 	for _, tok := range strings.Split(v, ",") {
 		tok = strings.TrimSpace(tok)
 		if !valid[tok] {
-			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,pdf | all)", tok)
+			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,pdf | all)", tok)
 		}
 		if seen[tok] {
 			return fmt.Errorf("-stages stage %q duplikat", tok)

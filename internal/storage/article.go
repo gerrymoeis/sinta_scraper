@@ -365,6 +365,66 @@ func (s *Store) UpdateArticleKeywords(journalID int64, recordID, keywordsJSON, p
 	return nil
 }
 
+// UpdateArticleAbstract = A5 backfill (doc 47 §7 Tahap A5): isi abstract_id/
+// abstract_en dari landing HANYA bila kedua kolom masih NULL — guard di
+// WHERE tak pernah menimpa data sumber (rerun idempoten). Catatan urutan:
+// upsert corpus menimpa abstract ke NULL saat re-scrape (UpsertArticle
+// abstract_id = excluded.abstract_id) → A5 wajib dijalankan SETELAH pass
+// corpus. Return baris kena: 1 = terisi · 0 = sudah terisi / id tak ada
+// (jujur — caller menghitung, bukan error).
+func (s *Store) UpdateArticleAbstract(id int64, absID, absEN string) (int64, error) {
+	if (absID == "") == (absEN == "") {
+		return 0, fmt.Errorf("articles: update abstrak id %d butuh tepat SATU kolom terisi (id=%q en=%q)", id, absID, absEN)
+	}
+	res, err := s.db.Exec(`
+		UPDATE articles SET abstract_id = ?, abstract_en = ?
+		WHERE id = ? AND abstract_id IS NULL AND abstract_en IS NULL`,
+		nilIfEmpty(absID), nilIfEmpty(absEN), id)
+	if err != nil {
+		return 0, fmt.Errorf("articles: update abstrak id %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("articles: update abstrak id %d rows: %w", id, err)
+	}
+	return n, nil
+}
+
+// AbstractTarget = 1 baris kandidat backfill abstrak A5 (doc 47 §7).
+type AbstractTarget struct {
+	ID         int64
+	JournalID  int64  // konteks log
+	ArticleURL string // selalu terisi (filter di bawah) — doi.org dst
+	Title      string // utk gerbang identitas R3 (judul halaman ≡ judul artikel)
+}
+
+// AbstractBackfillTargets = kandidat A5: kedua abstract NULL + punya URL +
+// BUKAN source=oai (A1 10 Des 2026: baris oai tanpa abstrak terbukti
+// sumbernya kosong / non-artikel → urusan fase pembersihan §8). Urut id
+// (determinisme). Pemanggil stage A5 memanggil ULANG untuk verifikasi:
+// sisa == target − filled (tulisan di luar run ini = ketidakcocokan → jujur).
+func (s *Store) AbstractBackfillTargets() ([]AbstractTarget, error) {
+	rows, err := s.db.Query(`
+		SELECT id, journal_id, article_url, title FROM articles
+		WHERE abstract_id IS NULL AND abstract_en IS NULL
+		  AND article_url IS NOT NULL AND article_url != ''
+		  AND source != 'oai'
+		ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("articles: kandidat backfill abstrak: %w", err)
+	}
+	defer rows.Close()
+	var out []AbstractTarget
+	for rows.Next() {
+		var t AbstractTarget
+		if err := rows.Scan(&t.ID, &t.JournalID, &t.ArticleURL, &t.Title); err != nil {
+			return nil, fmt.Errorf("articles: scan kandidat backfill: %w", err)
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // AllArticles = baca seluruh korpus (pass 2 TF-IDF & gold-test) — urut
 // journal_id, record_id (determinisme).
 func (s *Store) AllArticles() ([]ArticleRow, error) {
