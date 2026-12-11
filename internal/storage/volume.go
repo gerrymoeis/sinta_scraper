@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // Fungsi K6 REVISED (doc 41 §13.7 + gap-A/B + refine-C/D approve user 14 Okt):
@@ -88,6 +89,95 @@ func (s *Store) VolumeStatsComplete(journalID int64) (bool, error) {
 		return false, err
 	}
 	return complete == 1, nil
+}
+
+// ==== Tahap D / S2b (doc 47 §7-D, approve user 11 Des 2026) ====
+
+// TOCIssue = 1 entri dari journal_volume_stats.issues (JSON) — hanya
+// field yang dipakai stage `toc` (vol/no/year utk baris ingest ·
+// issue_url = target GET).
+type TOCIssue struct {
+	Vol      int64  `json:"vol"`
+	No       int64  `json:"no"`
+	Year     int64  `json:"year"`
+	IssueURL string `json:"issue_url"`
+}
+
+// TOCJournal = target stage `toc`: 1 jurnal + daftar issue-nya yang
+// punya issue_url terisi (URL didedup — arsip bisa menulis URL sama).
+type TOCJournal struct {
+	JournalID int64
+	Issues    []TOCIssue
+}
+
+// TOCJournalTargets = baca journal_volume_stats → pilih issue dgn
+// issue_url TERISI (yang kosong = entri crossref-only tanpa baris
+// arsip → memang bukan target, P1-13 backlog terpisah). jids kosong =
+// semua jurnal ber-stats. jid diminta TANPA baris stats → ERROR (pola
+// filterCorpusTargets: scope salah/typo tak pernah sunyi — stage
+// volume belum jalan utk jid itu). Jid dgn stats tapi nol issue_url
+// terisi = sah (dilewati halus, 0 GET).
+func (s *Store) TOCJournalTargets(jids []int64) ([]TOCJournal, error) {
+	query := `SELECT journal_id, issues FROM journal_volume_stats`
+	var args []any
+	if len(jids) > 0 {
+		ph := make([]string, len(jids))
+		for i, id := range jids {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		query += ` WHERE journal_id IN (` + strings.Join(ph, ",") + `)`
+	}
+	query += ` ORDER BY journal_id`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("volume_stats: target TOC: %w", err)
+	}
+	defer rows.Close()
+	seenJID := map[int64]bool{}
+	var out []TOCJournal
+	for rows.Next() {
+		var jid int64
+		var issuesJSON string
+		if err := rows.Scan(&jid, &issuesJSON); err != nil {
+			return nil, fmt.Errorf("volume_stats: scan target TOC: %w", err)
+		}
+		seenJID[jid] = true
+		var all []TOCIssue
+		if err := json.Unmarshal([]byte(issuesJSON), &all); err != nil {
+			return nil, fmt.Errorf("volume_stats: issues journal %d bukan JSON array valid: %w", jid, err)
+		}
+		seenURL := map[string]bool{}
+		var issues []TOCIssue
+		for _, is := range all {
+			u := strings.TrimSpace(is.IssueURL)
+			if u == "" || seenURL[u] {
+				continue
+			}
+			seenURL[u] = true
+			is.IssueURL = u
+			issues = append(issues, is)
+		}
+		if len(issues) > 0 {
+			out = append(out, TOCJournal{JournalID: jid, Issues: issues})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("volume_stats: iter target TOC: %w", err)
+	}
+	if len(jids) > 0 {
+		var missing []string
+		for _, id := range jids {
+			if !seenJID[id] {
+				missing = append(missing, fmt.Sprintf("%d", id))
+			}
+		}
+		if len(missing) > 0 {
+			return nil, fmt.Errorf("volume_stats: jid %s tanpa baris journal_volume_stats — jalankan stage volume dulu",
+				strings.Join(missing, ","))
+		}
+	}
+	return out, nil
 }
 
 // VolumeStats = baca 1 baris (test & audit); ok=false bila belum ada.

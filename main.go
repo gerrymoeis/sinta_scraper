@@ -224,7 +224,8 @@ func main() {
 	// lupa volume+corpus → store=nil → panic saat stage tsb dijalankan sendiri.
 	var store *storage.Store
 	if stagesInclude(*stages, "sinta") || stagesInclude(*stages, "garuda") || stagesInclude(*stages, "ojs") ||
-		stagesInclude(*stages, "volume") || stagesInclude(*stages, "corpus") || stagesInclude(*stages, "abstract") {
+		stagesInclude(*stages, "volume") || stagesInclude(*stages, "corpus") || stagesInclude(*stages, "abstract") ||
+		stagesInclude(*stages, "toc") {
 		s, err := storage.Open(*dbPath)
 		if err != nil {
 			log.Fatalf("GAGAL: buka db: %v", err)
@@ -558,6 +559,88 @@ func main() {
 		log.Println("stage corpus tidak diminta (-stages), dilewati")
 	}
 
+	// ── Stage toc (Tahap D / S2b — doc 47 §7-D): issue-TOC harvest + audit ──
+	// URUTAN: SETELAH volume (butuh journal_volume_stats.issues) & corpus;
+	// SEBELUM abstract — baris TOC abstract-NULL = kandidat A5 (satu run
+	// `-stages=corpus,toc,abstract` langsung melengkapi abstraknya).
+	if stagesInclude(*stages, "toc") && !stopflag.Stopped() {
+		tocJids, jerr := parseJournalIDs(*journalIDs)
+		if jerr != nil {
+			log.Fatalf("GAGAL: %v", jerr)
+		}
+		scope := fmt.Sprintf("-journal %s", *journalIDs)
+		if len(tocJids) == 0 {
+			tocJids = defaultTOCJournals // Q-D1: scope default = 21 jid sisa audit 11 Des
+			scope = "default 21 jid (audit kelengkapan 11 Des)"
+		}
+		log.Printf("stage toc: issue-TOC harvest + audit Lampiran B | scope=%s", scope)
+		tStart := time.Now()
+		tg := garuda.NewClient("toc", *userAgent, *minDelay, *maxDelay)
+		tocRes, tocErr := corpus.RunTOCHarvest(store, corpus.StageConfig{
+			JournalIDs: tocJids,
+			Client:     tg,
+			Solver:     tg,       // C3b-C: 403/468 → solver — HANYA bila SolverMode (bawaan getRetry)
+			SolverMode: true,     // issue TOC bisa di belakang CF (pola A5 approve 11 Des)
+			Workers:    *workers, // pool per jurnal — laju per-host tetap limiter T5
+			RetryDelay: 2 * time.Second,
+			Logf:       log.Printf,
+		})
+		log.Printf("stage toc durasi: %.1fs", time.Since(tStart).Seconds())
+		switch {
+		case tocErr != nil:
+			log.Printf("stage toc GAGAL: %v", tocErr)
+			if stageErr == nil {
+				stageErr = tocErr
+			}
+		case stopflag.Stopped() && !tocRes.Verified:
+			log.Printf("stage toc DIHENTIKAN (stop diminta): %s", tocRes.VerifyMsg)
+		case !tocRes.Verified:
+			log.Printf("stage toc BELUM LENGKAP: %s", tocRes.VerifyMsg)
+			log.Printf("resume: kandidat idempoten (yang sudah ada tak diulang) — jalankan: %s",
+				resumeCommand(os.Args, *dbPath))
+			if stageErr == nil {
+				stageErr = fmt.Errorf("stage toc belum lengkap: %s", tocRes.VerifyMsg)
+			}
+		}
+		if tocRes != nil {
+			log.Printf("[RINGKASAN] toc    : jid=%d issue=%d ok=%d gagal=%d err=%d",
+				tocRes.Journals, tocRes.Issues, tocRes.OK, tocRes.Gagal, tocRes.Err)
+			log.Printf("[RINGKASAN] toc    : artikel=%d insert=%d skip_id=%d skip_judul=%d under=%d missing_by_id=%d",
+				tocRes.TOCArticles, tocRes.Inserted, tocRes.SkipID, tocRes.SkipTitle,
+				tocRes.Under, tocRes.MissingByID)
+			log.Printf("[RINGKASAN] toc    : verifikasi %s", tocRes.VerifyMsg)
+		}
+		// ── Pass 2 otomatis (baris baru = dokumen TF-IDF bertambah — 0 GET) ──
+		if tocErr == nil && tocRes != nil && tocRes.Inserted > 0 && !stopflag.Stopped() {
+			tfStart := time.Now()
+			tfidfRes, tfErr := corpus.RunTFIDF(store, corpus.DefaultKeywordsDir, log.Printf)
+			log.Printf("stage toc pass2 durasi: %.1fs", time.Since(tfStart).Seconds())
+			switch {
+			case tfErr != nil:
+				log.Printf("stage toc pass2 GAGAL: %v", tfErr)
+				if stageErr == nil {
+					stageErr = tfErr
+				}
+			case stopflag.Stopped() && !tfidfRes.Verified:
+				log.Printf("stage toc pass2 DIHENTIKAN (stop diminta): %s", tfidfRes.VerifyMsg)
+			case !tfidfRes.Verified:
+				log.Printf("stage toc pass2 BELUM LENGKAP: %s", tfidfRes.VerifyMsg)
+				if stageErr == nil {
+					stageErr = fmt.Errorf("stage toc pass2 belum lengkap: %s", tfidfRes.VerifyMsg)
+				}
+			}
+			if tfidfRes != nil {
+				log.Printf("[RINGKASAN] tfidf   : docs=%d kandidat=%d tagged=%d no_signal=%d snapshot=v%d reused=%v",
+					tfidfRes.Docs, tfidfRes.Candidates, tfidfRes.Tagged, tfidfRes.NoSignal,
+					tfidfRes.SnapshotVersion, tfidfRes.SnapshotReused)
+			}
+		}
+	} else if stagesInclude(*stages, "toc") {
+		log.Println("stage toc dilewati — stop diminta")
+	} else {
+		log.Println("stage toc tidak diminta (-stages), dilewati")
+	}
+
 	// ── Stage abstract (A5 — doc 47 §7): backfill abstrak dari landing ──
 	// URUTAN WAJIB: SETELAH corpus — upsert corpus menimpa abstract ke NULL
 	// (UpsertArticle: abstract_id = excluded.abstract_id) → kandidat A5 hilang
@@ -821,7 +904,7 @@ func validStages(v string) error {
 	if v == "all" {
 		return nil
 	}
-	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "pdf": true}
+	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true}
 	seen := map[string]bool{}
 	for _, tok := range strings.Split(v, ",") {
 		tok = strings.TrimSpace(tok)
@@ -896,6 +979,15 @@ func validOAIMaxPages(n int) error {
 		return fmt.Errorf("-oai-max-pages harus >= 1 (dapat %d) — safety cap halaman OAI", n)
 	}
 	return nil
+}
+
+// defaultTOCJournals = 21 jid sisa audit kelengkapan 11 Des 2026
+// (doc 47 §7-D, Q-D1 approve user): 20 jurnal missing≥5 + j9155
+// Ulumuna (−266). Scope default stage `toc` bila -journal kosong —
+// segarkan daftar ini bila audit ulang Lampiran B berubah hasil.
+var defaultTOCJournals = []int64{
+	681, 711, 760, 806, 683, 4030, 12529, 20, 783, 2513,
+	677, 685, 492, 26, 2546, 859, 4049, 678, 3997, 3602, 9155,
 }
 
 // parseJournalIDs memvalidasi -journal (scope corpus — doc 43 §5.7, C6):

@@ -32,6 +32,11 @@ const (
 	ArticleSourceCrossref = "crossref"
 	ArticleSourceDOAJ     = "doaj"
 	ArticleSourceLand     = "landing"
+	// Sumber TOC (Tahap D / S2b — approve user 11 Des 2026): baris
+	// hasil issue-TOC harvest (baca issue_url → daftar artikel →
+	// ingest). Terpisah dari `landing` agar provenance jujur & audit
+	// "berapa dari TOC" bisa dihitung. Tanpa CHECK → tanpa migrasi.
+	ArticleSourceToc = "toc"
 )
 
 // ==== C7 B-additive (doc 43 §6.x.7-8 — approve user 27 Okt 2026) ====
@@ -92,7 +97,8 @@ type SubjectRow struct {
 // ArticleRow.Source — nilai liar DITOLAK sebelum menyentuh DB).
 func ValidMetaSource(s string) bool {
 	return s == ArticleSourceOAI || s == ArticleSourceCrossref ||
-		s == ArticleSourceDOAJ || s == ArticleSourceLand
+		s == ArticleSourceDOAJ || s == ArticleSourceLand ||
+		s == ArticleSourceToc
 }
 
 // nilInt64 = pointer → argumen SQL: nil → NULL (jujur "tak tersedia"),
@@ -148,8 +154,9 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 			a.Language, a.JournalID, a.RecordID)
 	}
 	if a.Source != ArticleSourceOAI && a.Source != ArticleSourceCrossref &&
-		a.Source != ArticleSourceDOAJ && a.Source != ArticleSourceLand {
-		return fmt.Errorf("articles: source %q di luar whitelist oai|crossref|doaj|landing (journal %d rec %q)",
+		a.Source != ArticleSourceDOAJ && a.Source != ArticleSourceLand &&
+		a.Source != ArticleSourceToc {
+		return fmt.Errorf("articles: source %q di luar whitelist oai|crossref|doaj|landing|toc (journal %d rec %q)",
 			a.Source, a.JournalID, a.RecordID)
 	}
 	// C7: default jujur "" → unknown (db lama / pemanggil lama tanpa atribut),
@@ -184,13 +191,13 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 	// nilai liar tak pernah menyentuh DB).
 	for _, au := range a.Authors {
 		if !ValidMetaSource(au.Source) {
-			return fmt.Errorf("articles: author source %q di luar whitelist oai|crossref|doaj|landing (journal %d rec %q)",
+			return fmt.Errorf("articles: author source %q di luar whitelist oai|crossref|doaj|landing|toc (journal %d rec %q)",
 				au.Source, a.JournalID, a.RecordID)
 		}
 	}
 	for _, su := range a.Subjects {
 		if !ValidMetaSource(su.Source) {
-			return fmt.Errorf("articles: subject source %q di luar whitelist oai|crossref|doaj|landing (journal %d rec %q)",
+			return fmt.Errorf("articles: subject source %q di luar whitelist oai|crossref|doaj|landing|toc (journal %d rec %q)",
 				su.Source, a.JournalID, a.RecordID)
 		}
 	}
