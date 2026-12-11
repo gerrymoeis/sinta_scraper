@@ -568,7 +568,8 @@ func main() {
 		ag := garuda.NewClient("abstract", *userAgent, *minDelay, *maxDelay)
 		abRes, abErr := corpus.RunAbstractBackfill(store, corpus.StageConfig{
 			Client:     ag,
-			Solver:     ag,       // mirror corpus (E7g: aktif hanya bila SolverMode)
+			Solver:     ag,       // mirror corpus (E7g: jalur normal tetap GetPlain murni)
+			SolverMode: true,     // C3b-C (approve 27 Okt, user setuju 11 Des): 403 CF challenge → tls-client + BrowserSolve; limiter per-host TETAP (garuda.Client.Get → limiterFor.Wait)
 			Workers:    *workers, // pool per-baris — laju tetap dijaga limiter per-host di client
 			RetryDelay: 2 * time.Second,
 			Logf:       log.Printf,

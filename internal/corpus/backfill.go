@@ -27,7 +27,10 @@ package corpus
 //
 // Klasifikasi jujur: Filled · Kosong (200 tanpa kandidat lolos) · LangUnknown
 // (ratio bahasa tak pasti → dilepas) · NotFound (404/410 terminal) · Gagal
-// (network/403/429/5xx habis retry → exit 1, rerun idempoten).
+// (network/429/5xx habis retry, ATAU 403/468 yang tetap non-200 setelah jalur
+// solver C3b-C — SolverMode aktif utk stage ini, approve user 11 Des: probe
+// membuktikan 403 = CF Managed Challenge "Cf-Mitigated: challenge"; jalur
+// normal tetap GetPlain murni, limiter per-host utuh) → exit 1, rerun idempoten.
 //
 // URUTAN WAJIB: upsert corpus menimpa abstract ke NULL (UpsertArticle —
 // abstract_id = excluded.abstract_id) → stage ini dijalankan SETELAH semua

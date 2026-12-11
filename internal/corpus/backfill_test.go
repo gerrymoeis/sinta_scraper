@@ -270,3 +270,81 @@ func TestRunAbstractBackfillGagal(t *testing.T) {
 		t.Errorf("VerifyMsg = %q — harus menyebut gagal=1", rep.VerifyMsg)
 	}
 }
+
+// TestRunAbstractBackfillSolver403 — C3b-C di A5 (approve user 11 Des 2026):
+// 403 CF challenge (fakta probe: Cf-Mitigated: challenge di petita/bnj) →
+// SolverMode aktif → solver (tls-client + BrowserSolve) menang → isi; solver
+// gagal → Gagal jujur + Verified=false. Jalur normal 200 tetap tanpa solver
+// (gate E7g di getRetry — bukan urusan stage ini).
+func TestRunAbstractBackfillSolver403(t *testing.T) {
+	seed := func(t *testing.T, url string) *storage.Store {
+		t.Helper()
+		st, err := storage.Open(filepath.Join(t.TempDir(), "solver403.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { st.Close() })
+		if _, err := st.UpsertJournals([]sinta.Journal{{ID: 1, Name: "Jurnal Uji", SintaRank: 1, SourcePage: 1}}); err != nil {
+			t.Fatalf("UpsertJournals: %v", err)
+		}
+		if err := st.UpsertArticle(storage.ArticleRow{
+			JournalID: 1, RecordID: "s1", Title: "Stress Gear Design",
+			ArticleURL: url, Language: LanguageUnknown,
+			KeywordsJSON: "[]", LicenseStatus: LicenseUnknown,
+			Source: storage.ArticleSourceCrossref, IsComplete: true,
+		}); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		return st
+	}
+
+	t.Run("403-challenge-solver-menang-terisi", func(t *testing.T) {
+		const u = "https://j.test/waf403"
+		st := seed(t, u)
+		g := &mockGetter{}
+		g.set(u, "<html>Just a moment</html>", 403)
+		sol := &mockSolver{body: page("Stress Gear Design - Jurnal",
+			`<meta name="citation_abstract" content="`+absENFix+`">`), status: 200}
+		cfg := StageConfig{Client: &syncGetter{g: g}, Solver: sol, SolverMode: true, RetryDelay: 0}
+		rep, err := RunAbstractBackfill(st, cfg)
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if rep.Filled != 1 || rep.Gagal != 0 || !rep.Verified {
+			t.Errorf("filled/gagal/verified = %d/%d/%v — mau 1/0/true", rep.Filled, rep.Gagal, rep.Verified)
+		}
+		if sol.hits != 1 {
+			t.Errorf("solver hits = %d — mau 1 (403 CF challenge → solver)", sol.hits)
+		}
+		if n := g.hits[u]; n != 1 {
+			t.Errorf("GetPlain hits = %d — mau 1 (403 non-transien: tanpa retry, langsung solver)", n)
+		}
+		got, err := st.Articles(1)
+		if err != nil || len(got) != 1 || got[0].AbstractEN != absENFix {
+			t.Errorf("isi DB = %d baris/en=%q — mau 1 baris terisi via solver", len(got), truncate(got[0].AbstractEN, 40))
+		}
+	})
+
+	t.Run("solver-gagal-403-jujur-tanpa-isi", func(t *testing.T) {
+		const u = "https://j.test/waf403b"
+		st := seed(t, u)
+		g := &mockGetter{}
+		g.set(u, "challenge", 403)
+		sol := &mockSolver{body: "masih diblokir", status: 403}
+		cfg := StageConfig{Client: &syncGetter{g: g}, Solver: sol, SolverMode: true, RetryDelay: 0}
+		rep, err := RunAbstractBackfill(st, cfg)
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if rep.Gagal != 1 || rep.Filled != 0 || rep.Verified {
+			t.Errorf("gagal/filled/verified = %d/%d/%v — mau 1/0/false", rep.Gagal, rep.Filled, rep.Verified)
+		}
+		if sol.hits != 1 {
+			t.Errorf("solver hits = %d — mau 1 (harus dicoba dulu sebelum menyerah)", sol.hits)
+		}
+		got, err := st.Articles(1)
+		if err != nil || got[0].AbstractEN != "" || got[0].AbstractID != "" {
+			t.Error("solve gagal → baris tak boleh terisi")
+		}
+	})
+}
