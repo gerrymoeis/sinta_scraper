@@ -86,3 +86,49 @@ func (s *Store) UpdateArticleYear(id int64, year int) (int64, error) {
 	}
 	return n, nil
 }
+
+// ── Opsi B (approve user 12 Des 2026): DIAGNOSIS read-only issue year=0 ──
+
+// Year0Issue = SATU entri issues[] dgn year=0 (placeholder) dari
+// journal_volume_stats — target diagnosis (GET halaman issue → tahun riil,
+// TANPA tulis DB). Window ikut di-scan: year-riil DALAM window = ancaman
+// is_complete (klaim komplit padahal issue belum terhitung).
+type Year0Issue struct {
+	JournalID   int64
+	Vol         int64 // 0 = gagal-parse volno (G2) — tetap target diagnosis
+	No          int64
+	IssueURL    string // "" = key absen (jujur — caller lewati)
+	AnchorYear  int64
+	WindowStart int64
+	WindowEnd   int64
+}
+
+// Year0IssueTargets = SEMUA issue year=0 (json_each; urut deterministik
+// journal,vol,no — pola YearNullTargets). year>0 TIDAK ikut. Field vol/no/
+// issue_url absen → 0/"" (jujur, tanpa asumsi).
+func (s *Store) Year0IssueTargets() ([]Year0Issue, error) {
+	rows, err := s.db.Query(`
+		SELECT s.journal_id, s.anchor_year, s.window_start, s.window_end,
+		       COALESCE(json_extract(j.value, '$.vol'), 0),
+		       COALESCE(json_extract(j.value, '$.no'), 0),
+		       COALESCE(json_extract(j.value, '$.issue_url'), '')
+		FROM journal_volume_stats s, json_each(s.issues) j
+		WHERE json_extract(j.value, '$.year') = 0
+		ORDER BY s.journal_id,
+		       COALESCE(json_extract(j.value, '$.vol'), 0),
+		       COALESCE(json_extract(j.value, '$.no'), 0)`)
+	if err != nil {
+		return nil, fmt.Errorf("volume_stats: target issue year=0: %w", err)
+	}
+	defer rows.Close()
+	var out []Year0Issue
+	for rows.Next() {
+		var t Year0Issue
+		if err := rows.Scan(&t.JournalID, &t.AnchorYear, &t.WindowStart,
+			&t.WindowEnd, &t.Vol, &t.No, &t.IssueURL); err != nil {
+			return nil, fmt.Errorf("volume_stats: scan issue year=0: %w", err)
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}

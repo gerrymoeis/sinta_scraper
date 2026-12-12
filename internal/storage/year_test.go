@@ -152,3 +152,64 @@ func TestUpsertYearNolTimpa(t *testing.T) {
 		t.Errorf("year sesudah koreksi = %d — mau 2019 (nilai baru non-NULL menang)", a.Year)
 	}
 }
+
+// ── Opsi B (approve user 12 Des 2026): DIAGNOSIS read-only issue year=0 ──
+
+// TestYear0IssueTargets — target = issue year=0 SAJA (urut deterministik
+// journal,vol,no); issue ber-tahun bukan target; issue_url/key absen → 0/""
+// (jujur — caller tangani); window/anchor ikut ter-scan utk klasifikasi
+// dampak (dalam/luar window → is_complete).
+func TestYear0IssueTargets(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "year0.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	rows := []VolumeStatsRow{
+		{JournalID: 1, AnchorYear: 2026, WindowStart: 2024, WindowEnd: 2026,
+			IssuesJSON: `[{"vol":31,"no":2,"year":0,"issue_url":"https://j.test/i/31"},` +
+				`{"vol":30,"no":1,"year":0,"issue_url":"https://j.test/i/30"},` +
+				`{"vol":32,"no":1,"year":2025,"issue_url":"https://j.test/i/32"}]`,
+			Source: "ojs", IsComplete: true, ProvenanceJSON: "{}"},
+		{JournalID: 2, AnchorYear: 2026, WindowStart: 2024, WindowEnd: 2026,
+			// vol0 = baris gagal-parse (G2) — tetap target diagnosis; tanpa key issue_url.
+			IssuesJSON: `[{"vol":0,"no":0,"year":0}]`,
+			Source:     "ojs", IsComplete: true, ProvenanceJSON: "{}"},
+	}
+	for _, r := range rows {
+		if err := st.UpsertVolumeStats(r); err != nil {
+			t.Fatalf("UpsertVolumeStats jid %d: %v", r.JournalID, err)
+		}
+	}
+
+	targets, err := st.Year0IssueTargets()
+	if err != nil {
+		t.Fatalf("Year0IssueTargets: %v", err)
+	}
+	// 3 year-0 (j1 vol31+vol30 · j2 vol0); year=2025 BUKAN target.
+	if len(targets) != 3 {
+		t.Fatalf("targets = %d — mau 3 (year0 saja; year2025 bukan target)", len(targets))
+	}
+	// Urut deterministik: j1 vol30 dulu, lalu vol31, lalu j2.
+	if targets[0].JournalID != 1 || targets[0].Vol != 30 || targets[0].No != 1 {
+		t.Errorf("targets[0] = %+v — mau j1 vol30no1 (urut vol naik)", targets[0])
+	}
+	if targets[0].IssueURL != "https://j.test/i/30" {
+		t.Errorf("url vol30 = %q — mau issue_url dari JSON", targets[0].IssueURL)
+	}
+	if targets[1].Vol != 31 || targets[1].IssueURL != "https://j.test/i/31" {
+		t.Errorf("targets[1] = %+v — mau j1 vol31 dgn url", targets[1])
+	}
+	if targets[2].JournalID != 2 || targets[2].Vol != 0 {
+		t.Errorf("targets[2] = %+v — mau j2 vol0 (gagal-parse tetap target)", targets[2])
+	}
+	if targets[2].IssueURL != "" {
+		t.Errorf("url vol0 = %q — mau \"\" (key absen, jujur)", targets[2].IssueURL)
+	}
+	// Window/anchor ter-scan utk klasifikasi dampak.
+	if targets[0].AnchorYear != 2026 || targets[0].WindowStart != 2024 || targets[0].WindowEnd != 2026 {
+		t.Errorf("window j1 = anchor %d [%d..%d] — mau 2026 [2024..2026]",
+			targets[0].AnchorYear, targets[0].WindowStart, targets[0].WindowEnd)
+	}
+}
