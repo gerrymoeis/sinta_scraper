@@ -56,6 +56,26 @@ func TestExtractLandingAbstract(t *testing.T) {
 			judul: "Analisis Gizi", mau: absIDFix, src: "dom_abstract",
 		},
 		{
+			// Fakta jpi 9752 (uji live 12 Des): <div class="article-abstract">
+			// berisi abstrak penuh — token PERSIS "abstract" tak match
+			// "article-abstract" → R2 melewatkan kandidat valid.
+			nama: "R2 DOM class article-abstract (fakta jpi 9752) → tertangkap",
+			body: page("Islamic Religious Learning for Muallaf at Pesantren - Jurnal Pendidikan Islam",
+				`<div class="article-abstract"><p>`+absENFix+`</p></div>`),
+			judul: "Islamic Religious Learning for Muallaf at Pesantren",
+			mau:   absENFix, src: "dom_abstract",
+		},
+		{
+			// Fakta jpi 9752: meta description berakhir ".Â<NSBP>" — mojibake
+			// double-encoding (byte UTF-8 NBSP pernah di-decode Latin-1) →
+			// gerbang akhirKalimat menolak walau 3 syarat R3 lain terpenuhi.
+			nama: "R3 description ujung mojibake Â+NBSP (fakta jpi 9752) → lolos",
+			body: page("Islamic Religious Learning for Muallaf at Pesantren - Jurnal Pendidikan Islam",
+				`<meta name="description" content="`+absENFix+"Â "+`">`),
+			judul: "Islamic Religious Learning for Muallaf at Pesantren",
+			mau:   absENFix, src: "meta_description",
+		},
+		{
 			nama: "R2 DOM heading-only (kasus ijtech) → ditolak, R3 description menyelamatkan",
 			body: page("Stress Gear Design - International Journal of Technology",
 				`<div class="section-title" id="abstract">Abstract</div>`+

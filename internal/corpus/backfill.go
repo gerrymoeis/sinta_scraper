@@ -42,6 +42,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 
@@ -66,6 +68,13 @@ var (
 	// "Abstrak: <teks>") di awal teks DOM — HANYA di strip bila diikuti
 	// spasi (heading murni "Abstract" tetap ditolak ambang, bukan diakali).
 	reLabelAbs = regexp.MustCompile(`(?i)^(abstract|abstrak|ringkasan|summary)\b[:.\-]?\s+`)
+	// reAbstractToken = token class yang MEMUAT kata "abstract" dengan batas
+	// spasi/`-`/`_`/tepi — pola template OJS3 "article-abstract" (fakta jpi
+	// 9752 12 Des: <div class="article-abstract"> berisi abstrak penuh tapi
+	// token PERSIS "abstract" tak match → R2 melewatkan kandidat valid).
+	// Batas di kedua sisi menahan "abstracts"/"abstractx" agar tak ikut
+	// cocok; kandidat tetap wajib ≥150 + terpanjang menang.
+	reAbstractToken = regexp.MustCompile(`(?i)(^|[\s_-])abstract($|[\s_-])`)
 )
 
 // AbstractReport = ringkasan jujur stage A5 (log + verifikasi exit code).
@@ -313,16 +322,19 @@ func pageTitle(doc *html.Node) string {
 	return out
 }
 
-// domAbstractText = teks elemen dgn id="abstract" ATAU token class
-// "abstract" — kandidat TERPANJANG menang (halaman bisa punya dua blok;
-// heading-only kecil kalah dari blok isi). Label section template di-strip.
+// domAbstractText = teks elemen dgn id="abstract" ATAU token class yang
+// memuat "abstract" (persis: "abstract" · "item abstract" · pola OJS3
+// "article-abstract" — fakta jpi 9752) — kandidat TERPANJANG menang
+// (halaman bisa punya dua blok; heading-only kecil kalah dari blok isi).
+// Label section template di-strip.
 func domAbstractText(doc *html.Node) string {
 	best := ""
 	walkHTML(doc, func(n *html.Node) {
 		if n.Type != html.ElementNode {
 			return
 		}
-		ketemu := getAttrLocal(n, "id") == "abstract" || hasClassToken(getAttrLocal(n, "class"), "abstract")
+		ketemu := getAttrLocal(n, "id") == "abstract" ||
+			reAbstractToken.MatchString(getAttrLocal(n, "class"))
 		if !ketemu {
 			return
 		}
@@ -383,13 +395,34 @@ var blockTags = map[string]bool{
 }
 
 // normAbsText = rapihkan kandidat: tag literal di atribut → strip (entity
-// sudah di-decode parser), whitespace collapse.
+// sudah di-decode parser), whitespace collapse, buang ekor tak terlihat
+// (trimInvisibleTail — lihat fungsinya utk fakta mojibake jpi 9752).
 func normAbsText(s string) string {
 	s = strings.TrimSpace(s)
 	if reTagLike.MatchString(s) {
 		s = stripHTML(s)
 	}
-	return strings.Join(strings.Fields(s), " ")
+	return trimInvisibleTail(strings.Join(strings.Fields(s), " "))
+}
+
+// trimInvisibleTail = buang karakter tak terlihat di EKOR teks: whitespace
+// unicode (NBSP U+00A0 = IsSpace), kontrol, format (Cf: ZWSP/SHY/BOM), dan
+// U+00C2 'Â' — penanda mojibake TERBUKTI (fakta jpi 9752: meta description
+// berakhir ".Â<NBSP>" = byte UTF-8 NBSP pernah di-decode Latin-1 → gerbang
+// akhirKalimat menolak abstrak valid walau 3 syarat R3 lain terpenuhi;
+// 39 baris abstract_en di DB juga berakhiran 'Â' = artefak, bukan teks
+// ilmiah EN/ID). HANYA ekor — 'Â'/NBSP di tengah teks tak tersentuh
+// (2.782 abstract mengandung NBSP tengah = sah).
+func trimInvisibleTail(s string) string {
+	for len(s) > 0 {
+		r, size := utf8.DecodeLastRuneInString(s)
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.In(r, unicode.Cf) || r == 'Â' {
+			s = s[:len(s)-size]
+			continue
+		}
+		break
+	}
+	return s
 }
 
 // akhirKalimat = gerbang anti-truncate R3: wajib berakhir tanda kalimat;
