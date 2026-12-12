@@ -218,6 +218,8 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 		return fmt.Errorf("articles: begin journal %d rec %q: %w", a.JournalID, a.RecordID, err)
 	}
 	defer tx.Rollback() // no-op bila sudah commit — pola tx idempoten
+	// 6C: year COALESCE nol-timpa (pola 1A) — rerun tanpa tahun (excluded
+	// NULL) TIDAK menghapus year terisi; koreksi non-NULL tetap menang.
 	_, err = tx.Exec(`
 		INSERT INTO articles
 			(journal_id, record_id, volume_no, issue_no, year, title, doi,
@@ -228,7 +230,7 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 		ON CONFLICT(journal_id, record_id) DO UPDATE SET
 			volume_no = excluded.volume_no,
 			issue_no = excluded.issue_no,
-			year = excluded.year,
+			year = COALESCE(excluded.year, articles.year),
 			title = excluded.title,
 			doi = excluded.doi,
 			article_url = excluded.article_url,
