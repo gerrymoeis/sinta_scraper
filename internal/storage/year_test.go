@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -211,5 +212,74 @@ func TestYear0IssueTargets(t *testing.T) {
 	if targets[0].AnchorYear != 2026 || targets[0].WindowStart != 2024 || targets[0].WindowEnd != 2026 {
 		t.Errorf("window j1 = anchor %d [%d..%d] — mau 2026 [2024..2026]",
 			targets[0].AnchorYear, targets[0].WindowStart, targets[0].WindowEnd)
+	}
+}
+
+// TestSetIssueYear — tulis tahun-riil hasil diagnosis ke issues[] (C2):
+// HANYA issue year=0 (nol-timpa, idempoten — pola UpdateArticleYear),
+// year_source="issue_title" (sumber = halaman issue, konsisten 6C),
+// guard rentang [1900..2030] + url kosong DITOLAK sebelum DB,
+// url tak ketemu → 0 baris (jujur).
+func TestSetIssueYear(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "sety.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	issues := `[{"vol":1,"no":1,"year":0,"issue_url":"https://j.test/i/1","year_source":""},` +
+		`{"vol":1,"no":2,"year":2024,"issue_url":"https://j.test/i/2","year_source":"archive"},` +
+		`{"vol":2,"no":1,"year":0,"issue_url":"https://j.test/i/3","year_source":""}]`
+	if err := st.UpsertVolumeStats(VolumeStatsRow{
+		JournalID: 1, AnchorYear: 2026, WindowStart: 2024, WindowEnd: 2026,
+		IssuesJSON: issues, Source: "ojs", IsComplete: true, ProvenanceJSON: "{}",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	// 1) year0 → terisi 2026 dgn label issue_title.
+	n, err := st.SetIssueYear(1, "https://j.test/i/1", 2026)
+	if err != nil || n != 1 {
+		t.Fatalf("SetIssueYear = %d err=%v — mau 1/nil", n, err)
+	}
+	v, ok, err := st.VolumeStats(1)
+	if err != nil || !ok {
+		t.Fatalf("VolumeStats: %v ok=%v", err, ok)
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal([]byte(v.IssuesJSON), &arr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if y := int(arr[0]["year"].(float64)); y != 2026 {
+		t.Errorf("i/1 year = %d — mau 2026", y)
+	}
+	if src, _ := arr[0]["year_source"].(string); src != "issue_title" {
+		t.Errorf("i/1 source = %q — mau issue_title", src)
+	}
+	// 2) Idempoten: ulang (year sudah terisi) → 0 baris.
+	if n, err := st.SetIssueYear(1, "https://j.test/i/1", 2025); err != nil || n != 0 {
+		t.Errorf("ulang = %d err=%v — mau 0 (nol-timpa)", n, err)
+	}
+	// 3) Issue year-terisi (archive) tak pernah disentuh.
+	if n, err := st.SetIssueYear(1, "https://j.test/i/2", 2025); err != nil || n != 0 {
+		t.Errorf("year-terisi = %d err=%v — mau 0", n, err)
+	}
+	// 4) Guard rentang + url kosong DITOLAK sebelum DB.
+	if _, err := st.SetIssueYear(1, "https://j.test/i/3", 1899); err == nil {
+		t.Error("1899 harusnya DITOLAK")
+	}
+	if _, err := st.SetIssueYear(1, "https://j.test/i/3", 2031); err == nil {
+		t.Error("2031 harusnya DITOLAK")
+	}
+	if _, err := st.SetIssueYear(1, "", 2026); err == nil {
+		t.Error("url kosong harusnya DITOLAK")
+	}
+	// 5) Url tak ketemu → 0 (jujur).
+	if n, err := st.SetIssueYear(1, "https://j.test/i/999", 2026); err != nil || n != 0 {
+		t.Errorf("url asing = %d err=%v — mau 0", n, err)
+	}
+	// 6) i/3 (year0, belum disentuh) masih 0 — sisa jujur.
+	if y := int(arr[2]["year"].(float64)); y != 0 {
+		t.Errorf("i/3 year = %d — mau tetap 0", y)
 	}
 }

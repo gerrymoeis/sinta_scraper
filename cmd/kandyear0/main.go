@@ -9,9 +9,12 @@
 //	tanpa_tahun   = halaman issue memang tanpa tahun di <title>;
 //	http_err      = st≠200 / transport (jujur — apa adanya).
 //
-// TANPA menulis apa pun ke DB (murni diagnosis — keputusan lanjutan:
-// A dokumentasi / C2 fix — menunggu hasil + approve user). Delay per-host
-// [1s..3s] etika T5 (limiter garuda.Client; GetPlain tanpa retry).
+// Mode -apply (C2 — approve user 12 Des 2026): tulis tahun-riil thn>0 ke
+// issues[] via storage.SetIssueYear (nol-timpa, idempoten) — guard rerun
+// stage volume via volume.MergeIssueYears. Default TANPA -apply =
+// diagnosis read-only, TANPA menulis apa pun. Delay per-host [1s..3s]
+// etika T5 (limiter garuda.Client; GetPlain tanpa retry). Backup db
+// dijalankan eksekutor SEBELUM run -apply (pola 8A/11B/6C).
 // Alat sekali pakai; BUKAN bagian dari pipeline (-stages).
 package main
 
@@ -41,6 +44,8 @@ func klasifikasi(thn int, ws, we int64) string {
 
 func main() {
 	dbPath := flag.String("db", "data/sinta-r1-20261209-freshC3.db", "path db kerja")
+	apply := flag.Bool("apply", false,
+		"C2: tulis tahun-riil thn>0 ke issues[] (nol-timpa) — default: diagnosis read-only")
 	flag.Parse()
 
 	store, err := storage.Open(*dbPath)
@@ -65,6 +70,7 @@ func main() {
 	c := garuda.NewClient("kandyear0", ua, time.Second, 3*time.Second)
 
 	byKat := map[string]int{}
+	applied := 0 // C2: jumlah issue benar-benar tertulis (nol-timpa)
 	for _, t := range targets {
 		if t.IssueURL == "" {
 			byKat["tanpa_url"]++
@@ -82,13 +88,29 @@ func main() {
 			kat = klasifikasi(thn, t.WindowStart, t.WindowEnd)
 		}
 		byKat[kat]++
-		fmt.Printf("[%s] j%d vol%dno%d window=[%d..%d] → %d (st=%d err=%v) %s\n",
-			kat, t.JournalID, t.Vol, t.No, t.WindowStart, t.WindowEnd, thn, st, err, t.IssueURL)
+		note := ""
+		if *apply && thn > 0 {
+			n, err := store.SetIssueYear(t.JournalID, t.IssueURL, thn)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "apply j%d %s: %v\n", t.JournalID, t.IssueURL, err)
+				os.Exit(1)
+			}
+			applied += n
+			if n > 0 {
+				note = fmt.Sprintf(" [C2 terisi=%d]", n)
+			}
+		}
+		fmt.Printf("[%s] j%d vol%dno%d window=[%d..%d] → %d (st=%d err=%v)%s %s\n",
+			kat, t.JournalID, t.Vol, t.No, t.WindowStart, t.WindowEnd, thn, st, err, note, t.IssueURL)
 	}
 
-	// ── ringkasan (audit jujur — bahan keputusan A vs C2) ────────────────
+	// ── ringkasan (audit jujur) ──────────────────────────────────────────
 	// Map access Go = 0 bila kunci absen (tak perlu helper).
-	fmt.Printf("== RINGKASAN DIAGNOSIS (nol tulis DB) ==\n")
+	mode := "nol tulis DB"
+	if *apply {
+		mode = fmt.Sprintf("C2 apply: %d issue tertulis (nol-timpa)", applied)
+	}
+	fmt.Printf("== RINGKASAN (%s) ==\n", mode)
 	fmt.Printf("total=%d dalam_window=%d luar_window=%d tanpa_tahun=%d http_err=%d tanpa_url=%d\n",
 		len(targets), byKat["dalam_window"], byKat["luar_window"],
 		byKat["tanpa_tahun"], byKat["http_err"], byKat["tanpa_url"])

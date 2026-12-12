@@ -373,6 +373,23 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 	// Gap-E (H18): OJS tanpa ISSN = crossref MUSTAHIL (bukan gagal sementara)
 	// — TIDAK set archiveParsial; archive+TOC tetap bisa lengkap → complete.
 
+	// ── C2 (approve user 12 Des 2026): baca JSON lama SEBELUM upsert —
+	// merge tahun-riil hasil diagnosis (kandyear0 -apply) supaya rerun
+	// stage volume TIDAK mengembalikan placeholder year=0. Anchor/window
+	// TIDAK disentuh (merge murni level issues — Compute tetap jalan dgn
+	// data mentah archive). Jalur crossref-only TIDAK diwire (issues-nya
+	// VI crossref tanpa issue_url — year0 berasal dari archive; resolve
+	// hilang saat jalur itu jalan = kondisi pra-C2 juga begitu; ulang
+	// -apply bila perlu).
+	oldVS, okOld, err := store.VolumeStats(t.ID)
+	if err != nil {
+		return err
+	}
+	oldJSON := ""
+	if okOld {
+		oldJSON = oldVS.IssuesJSON
+	}
+
 	// ── Compute#1 (TOC kosong) → anchor + window + issues raw ──
 	r1 := Compute(Input{Archive: archive, Crossref: cr})
 	if r1.AnchorYear == 0 {
@@ -381,9 +398,17 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 		return nil
 	}
 
+	// ── C2 merge SEBELUM tocTargets: issue year0 dgn tahun-riil terisi
+	// ikut terpilih jadi target TOC bila jatuh dalam window (3 vol-valid
+	// case — tanpa merge, year0 tak pernah terpilih → TOC & audit buta). ──
+	issues1, nMerge1 := MergeIssueYears(r1.IssuesJSON, oldJSON)
+	if nMerge1 > 0 {
+		logf("[volume] j%d: C2 merge tahun-riil diagnosis → %d issue year0 terisi (sebelum TOC)", t.ID, nMerge1)
+	}
+
 	// ── TOC GET utk issue dlm window (BY issue_url — D1; cap maxTOC) ──
 	toc := map[string]int{}
-	tocTarget := tocTargets(r1.IssuesJSON, r1.WindowStart, r1.WindowEnd, maxTOC)
+	tocTarget := tocTargets(issues1, r1.WindowStart, r1.WindowEnd, maxTOC)
 	for _, u := range tocTarget {
 		body, st, _, _ := getRetry(cfg, u, archiveURL)
 		rep.TOCGET++
@@ -408,6 +433,12 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 
 	// ── Compute#2 final + tulis ──
 	r2 := Compute(Input{Archive: archive, Crossref: cr, TOC: toc})
+	// C2 merge final: tahun-riil diagnosis ikut tertulis (idempoten —
+	// rerun berikut old sudah berisi year>0 → nol merge).
+	issues2, nMerge2 := MergeIssueYears(r2.IssuesJSON, oldJSON)
+	if nMerge2 > 0 {
+		logf("[volume] j%d: C2 merge tahun-riil diagnosis → %d issue year0 terisi (final)", t.ID, nMerge2)
+	}
 	complete := r2.IsComplete && !archiveParsial
 	src := "ojs"
 	if hSt != 200 {
@@ -425,7 +456,7 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 		JournalID: t.ID, AnchorYear: r2.AnchorYear, WindowStart: r2.WindowStart,
 		WindowEnd: r2.WindowEnd, VolPerYearAvg: r2.VolPerYear,
 		ArticlesPerVolumeAvg: r2.ArtPerVol, ReleaseMonths: r2.ReleaseMonths,
-		IssuesJSON: r2.IssuesJSON, Source: src, IsComplete: complete,
+		IssuesJSON: issues2, Source: src, IsComplete: complete,
 		ProvenanceJSON: string(prov),
 	}); err != nil {
 		return err

@@ -1,6 +1,11 @@
 package storage
 
-import "fmt"
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+)
 
 // ── Tahap 6C (approve user 12 Des 2026): isi articles.year yang NULL
 // (946 baris · 7 jurnal · 88 halaman issue unik) — TANPA penghapusan/
@@ -131,4 +136,76 @@ func (s *Store) Year0IssueTargets() ([]Year0Issue, error) {
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// issueSourceDiagnosis = label year_source utk tahun hasil GET halaman
+// issue (C2 — konsisten 6C: sumber = <title> halaman issue; berbeda dari
+// "archive" (parse baris arsip) & "crossref" (deposit)).
+const issueSourceDiagnosis = "issue_title"
+
+// SetIssueYear = tulis tahun-riil hasil diagnosis ke issues[] SATU baris
+// journal_volume_stats (C2 — approve user 12 Des 2026). HANYA issue dgn
+// year=0 pada issue_url tsb (nol-timpa — pola UpdateArticleYear;
+// idempoten: ulang = 0). year_source="issue_title" (jujur — sumber =
+// halaman issue). Guard rentang [1900..2030] + url kosong DITOLAK sebelum
+// DB (pola whitelist writer). Tulis via SATU PINTU UpsertVolumeStats.
+// Return jumlah issue berubah.
+func (s *Store) SetIssueYear(journalID int64, issueURL string, year int) (int, error) {
+	if year < yearMinStore || year > yearMaxStore {
+		return 0, fmt.Errorf("volume_stats: set year j%d ditolak — %d di luar [1900..2030]",
+			journalID, year)
+	}
+	if issueURL == "" {
+		return 0, fmt.Errorf("volume_stats: set year j%d ditolak — issue_url kosong", journalID)
+	}
+	v, ok, err := s.VolumeStats(journalID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil // belum ada baris — jujur, nol perubahan
+	}
+	var arr []map[string]any
+	dec := json.NewDecoder(strings.NewReader(v.IssuesJSON))
+	dec.UseNumber() // angka utuh — encode ulang tanpa notasi ilmiah
+	if err := dec.Decode(&arr); err != nil {
+		return 0, fmt.Errorf("volume_stats: decode issues j%d: %w", journalID, err)
+	}
+	n := 0
+	for _, m := range arr {
+		u, _ := m["issue_url"].(string)
+		if u != issueURL {
+			continue
+		}
+		if issueYearNum(m["year"]) != 0 {
+			continue // nol-timpa: year terisi tak pernah ditimpa
+		}
+		m["year"] = json.Number(strconv.Itoa(year))
+		m["year_source"] = issueSourceDiagnosis
+		n++
+	}
+	if n == 0 {
+		return 0, nil
+	}
+	b, err := json.Marshal(arr)
+	if err != nil {
+		return 0, fmt.Errorf("volume_stats: encode issues j%d: %w", journalID, err)
+	}
+	v.IssuesJSON = string(b)
+	if err := s.UpsertVolumeStats(v); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// issueYearNum = nilai year JSON → int (json.Number/float64; lain → 0).
+func issueYearNum(v any) int {
+	switch x := v.(type) {
+	case json.Number:
+		n, _ := x.Int64()
+		return int(n)
+	case float64:
+		return int(x)
+	}
+	return 0
 }

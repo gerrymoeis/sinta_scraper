@@ -407,6 +407,90 @@ Vol. 11 No. 1
 	}
 }
 
+// ---- C2 (approve user 12 Des 2026): merge tahun-riil hasil diagnosis ----
+
+// TestMergeIssueYears — merge pindahkan year+year_source dari JSON LAMA ke
+// BARU HANYA utk issue year=0 di baru (kunci = issue_url; anchor/window TIDAK
+// disentuh — merge murni di level issues). year terisi di baru tak pernah
+// ditimpa; url kosong/tak ada di lama → dibiarkan 0 (jujur); old rusak →
+// baru utuh (nol merge); idempoten (ulang = 0).
+func TestMergeIssueYears(t *testing.T) {
+	newJ := `[{"vol":30,"no":1,"year":0,"month":0,"article_count":5,"count_source":"toc","issue_url":"https://j.test/i/30","year_source":""},` +
+		`{"vol":31,"no":1,"year":2024,"month":3,"article_count":4,"count_source":"toc","issue_url":"https://j.test/i/31","year_source":"archive"},` +
+		`{"vol":32,"no":1,"year":0,"month":0,"article_count":0,"issue_url":"https://j.test/i/32","year_source":""}]`
+	oldJ := `[{"vol":30,"no":1,"year":2026,"issue_url":"https://j.test/i/30","year_source":"issue_title"},` +
+		`{"vol":33,"no":1,"year":2025,"issue_url":"https://j.test/i/33","year_source":"issue_title"}]`
+
+	merged, n := MergeIssueYears(newJ, oldJ)
+	if n != 1 {
+		t.Fatalf("n = %d — mau 1 (hanya i/30: year0-new + year>0-old)", n)
+	}
+	byURL := parseIssuesMap(t, merged)
+	if y := toIntT(byURL["https://j.test/i/30"]["year"]); y != 2026 {
+		t.Errorf("i/30 year = %d — mau 2026 dari old", y)
+	}
+	if src, _ := byURL["https://j.test/i/30"]["year_source"].(string); src != "issue_title" {
+		t.Errorf("i/30 source = %q — mau issue_title dari old", src)
+	}
+	// year TERISI di new (archive 2024) tak pernah ditimpa old.
+	if y := toIntT(byURL["https://j.test/i/31"]["year"]); y != 2024 {
+		t.Errorf("i/31 year = %d — mau tetap 2024 (tak ditimpa)", y)
+	}
+	// year0-new tapi TAK ADA di old → tetap 0 (jujur).
+	if y := toIntT(byURL["https://j.test/i/32"]["year"]); y != 0 {
+		t.Errorf("i/32 year = %d — mau tetap 0 (tak ada di old)", y)
+	}
+	// article_count asli utuh (merge tak menyentuh field lain).
+	if c := toIntT(byURL["https://j.test/i/30"]["article_count"]); c != 5 {
+		t.Errorf("i/30 article_count = %d — mau tetap 5", c)
+	}
+
+	// Idempoten: merge ulang dgn new yang SUDAH terisi → 0.
+	if _, n2 := MergeIssueYears(merged, oldJ); n2 != 0 {
+		t.Errorf("merge ulang = %d — mau 0 (idempoten)", n2)
+	}
+	// Old rusak / kosong → baru utuh, nol merge (tak panic).
+	if got, n3 := MergeIssueYears(newJ, "bukan-json"); n3 != 0 || got != newJ {
+		t.Errorf("old rusak = (%q,%d) — mau (new-utuh,0)", got, n3)
+	}
+	if _, n4 := MergeIssueYears(newJ, ""); n4 != 0 {
+		t.Errorf("old kosong = %d — mau 0", n4)
+	}
+	// Url kosong di new → tak pernah match (anti match ""=="" yang salah).
+	emptyNew := `[{"vol":0,"no":0,"year":0,"issue_url":"","year_source":""}]`
+	emptyOld := `[{"vol":0,"no":0,"year":2025,"issue_url":"","year_source":"issue_title"}]`
+	if _, n5 := MergeIssueYears(emptyNew, emptyOld); n5 != 0 {
+		t.Errorf("url kosong = %d — mau 0 (skip, anti false-match)", n5)
+	}
+}
+
+// parseIssuesMap = decode issues JSON → map per issue_url (test helper).
+func parseIssuesMap(t *testing.T, s string) map[string]map[string]any {
+	t.Helper()
+	var arr []map[string]any
+	if err := json.Unmarshal([]byte(s), &arr); err != nil {
+		t.Fatalf("decode merged: %v", err)
+	}
+	out := map[string]map[string]any{}
+	for _, m := range arr {
+		u, _ := m["issue_url"].(string)
+		out[u] = m
+	}
+	return out
+}
+
+// toIntT = nilai JSON → int (float64 encoding/json; 0 bila absen).
+func toIntT(v any) int {
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return int(n)
+	}
+	return 0
+}
+
 // ---- refine-D: bulan issue = min(bulan artikel) ----
 
 func TestComputeRefineD_MinBulan(t *testing.T) {

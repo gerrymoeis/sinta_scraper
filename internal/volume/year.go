@@ -1,6 +1,7 @@
 package volume
 
 import (
+	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
@@ -115,4 +116,87 @@ func tahunSane(s string) int {
 		return 0
 	}
 	return n
+}
+
+// ── C2 (approve user 12 Des 2026): merge tahun-riil hasil diagnosis ──
+
+// MergeIssueYears = pindahkan year + year_source dari JSON LAMA (hasil
+// apply diagnosis kandyear0 -apply) ke JSON BARU (hasil Compute rerun
+// stage volume) HANYA utk issue year=0 di baru — kunci issue_url.
+// Guard: anchor/window TIDAK disentuh (merge murni level issues → rerun
+// stage volume tak mengembalikan placeholder · tahun terisi di baru tak
+// pernah ditimpa · url kosong di-skip anti false-match ""=="" · old
+// kosong/rusak → baru utuh nol-merge, jujur). Idempoten: ulang = 0.
+// Return JSON merged + jumlah issue terisi.
+func MergeIssueYears(newJSON, oldJSON string) (string, int) {
+	if newJSON == "" || oldJSON == "" {
+		return newJSON, 0
+	}
+	newI, err1 := decodeIssueMaps(newJSON)
+	oldI, err2 := decodeIssueMaps(oldJSON)
+	if err1 != nil || err2 != nil {
+		return newJSON, 0
+	}
+	// Index old: issue_url → issue (year>0 saja — hasil resolve sah).
+	byURL := map[string]map[string]any{}
+	for _, o := range oldI {
+		u, _ := o["issue_url"].(string)
+		if u == "" {
+			continue
+		}
+		if numInt(o["year"]) > 0 {
+			byURL[u] = o
+		}
+	}
+	n := 0
+	for _, m := range newI {
+		if numInt(m["year"]) != 0 {
+			continue // year terisi → jangan ditimpa
+		}
+		u, _ := m["issue_url"].(string)
+		if u == "" {
+			continue
+		}
+		o, ok := byURL[u]
+		if !ok {
+			continue
+		}
+		m["year"] = o["year"] // json.Number utuh — tanpa re-parse float
+		if src, ok := o["year_source"].(string); ok && src != "" {
+			m["year_source"] = src
+		}
+		n++
+	}
+	if n == 0 {
+		return newJSON, 0
+	}
+	b, err := json.Marshal(newI)
+	if err != nil {
+		return newJSON, 0
+	}
+	return string(b), n
+}
+
+// decodeIssueMaps = parse issues JSON dgn json.Number (angka utuh — encode
+// ulang tanpa notasi ilmiah); gagal → err (caller nol-merge, jujur).
+func decodeIssueMaps(s string) ([]map[string]any, error) {
+	var out []map[string]any
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// numInt = nilai JSON (json.Number/float64) → int; tipe lain → 0.
+func numInt(v any) int {
+	switch x := v.(type) {
+	case json.Number:
+		n, _ := x.Int64()
+		return int(n)
+	case float64:
+		return int(x)
+	}
+	return 0
 }
