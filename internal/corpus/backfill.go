@@ -207,7 +207,20 @@ func abstractOne(cfg StageConfig, store *storage.Store, t storage.AbstractTarget
 		return h
 	}
 
-	text, src := extractLandingAbstract(body, t.Title)
+	// Parse body SATU KALI: (a) meta incremental P2-10/12 SEBELUM jalur
+	// "kosong" — artikel tanpa abstrak punya citation_firstpage, jadi ikut
+	// terisi dari GET yang memang terjadi (nol GET tambahan); (b) ekstrak
+	// abstrak R1→R2→R3. perr != nil → text tetap "" → jalur "kosong"
+	// (perilaku lama extractLandingAbstract).
+	doc, perr := html.Parse(bytes.NewReader(body))
+	var text, src string
+	if perr == nil {
+		if merr := simpanMetaLanding(store, doc, t, logf); merr != nil {
+			h.err = merr
+			return h
+		}
+		text, src = extractLandingAbstractDoc(doc, t.Title)
+	}
 	if text == "" {
 		h.kosong = 1
 		logf("[abstract] j%d id=%d st=200 tanpa kandidat lolos aturan — %s", t.JournalID, t.ID, t.ArticleURL)
@@ -255,6 +268,13 @@ func extractLandingAbstract(body []byte, judulArtikel string) (string, string) {
 	if err != nil {
 		return "", ""
 	}
+	return extractLandingAbstractDoc(doc, judulArtikel)
+}
+
+// extractLandingAbstractDoc = inti R1→R2→R3 dari doc SUDAH di-parse —
+// dipakai abstractOne: parse body SATU KALI utk abstrak + meta
+// incremental P2-10/12 (boros parse dobel = sia-sia).
+func extractLandingAbstractDoc(doc *html.Node, judulArtikel string) (string, string) {
 	// R1: meta citation_abstract — sumber spesifik, tanpa gerbang identitas.
 	if t := normAbsText(metaContent(doc, "citation_abstract")); len(t) >= absMinSpesifik {
 		return t, "citation_abstract"
@@ -320,6 +340,75 @@ func pageTitle(doc *html.Node) string {
 		}
 	})
 	return out
+}
+
+// metaContentAll = SEMUA content meta dgn name/property persis (case-
+// insensitive, urut kemunculan dokumen) — utk meta BERULANG (citation_author
+// dst). Kandidat kosong (content="") dilewati (pola metaContent).
+func metaContentAll(doc *html.Node, name string) []string {
+	var out []string
+	walkHTML(doc, func(n *html.Node) {
+		if n.Type != html.ElementNode || n.Data != "meta" {
+			return
+		}
+		var nm, content string
+		for _, a := range n.Attr {
+			switch strings.ToLower(a.Key) {
+			case "name", "property":
+				nm = strings.ToLower(a.Val)
+			case "content":
+				content = a.Val
+			}
+		}
+		if nm == name && content != "" {
+			out = append(out, strings.TrimSpace(content))
+		}
+	})
+	return out
+}
+
+// extractLandingPages = meta citation_firstpage/lastpage (OJS3) →
+// (first, last). "" = tak ada (jujur — caller hanya menulis bila terisi;
+// COALESCE nol timpa di storage).
+func extractLandingPages(doc *html.Node) (string, string) {
+	return metaContent(doc, "citation_firstpage"), metaContent(doc, "citation_lastpage")
+}
+
+// extractAuthorMeta = meta citation_author + citation_author_institution
+// (urut kemunculan masing-masing) → (names, insts). insts bisa lebih
+// pendek/kosong (institution tak selalu dicetak utk tiap penulis) —
+// VERIFIKASI jumlah & urutan = tugas storage UpdateAuthorAffiliations,
+// bukan tebakan di sini.
+func extractAuthorMeta(doc *html.Node) (names, insts []string) {
+	return metaContentAll(doc, "citation_author"),
+		metaContentAll(doc, "citation_author_institution")
+}
+
+// simpanMetaLanding = incremental P2-10/12 (opsi A — approve user 12 Des
+// 2026): simpan halaman + afiliasi dari landing yang SUDAH di-GET (nol GET
+// tambahan; re-fetch massal ditolak). Idempoten (COALESCE nol timpa);
+// afiliasi hanya bila verifikasi urutan nama lolos di storage. Error tulis
+// DB → kembalikan (caller memutuskan fatal — pola tulis A5).
+func simpanMetaLanding(store *storage.Store, doc *html.Node, t storage.AbstractTarget, logf func(string, ...any)) error {
+	first, last := extractLandingPages(doc)
+	names, insts := extractAuthorMeta(doc)
+	if first == "" && last == "" && len(insts) == 0 {
+		return nil // nol meta → nol tulis (log tetap bersih)
+	}
+	if _, err := store.UpdateArticlePages(t.ID, first, last); err != nil {
+		return fmt.Errorf("abstract meta: halaman id=%d: %w", t.ID, err)
+	}
+	nAff := 0
+	if len(insts) > 0 {
+		n, err := store.UpdateAuthorAffiliations(t.ID, names, insts)
+		if err != nil {
+			return fmt.Errorf("abstract meta: afiliasi id=%d: %w", t.ID, err)
+		}
+		nAff = int(n)
+	}
+	logf("[abstract] j%d id=%d meta: pages %s-%s · aff %d terisi — %s",
+		t.JournalID, t.ID, first, last, nAff, t.ArticleURL)
+	return nil
 }
 
 // domAbstractText = teks elemen dgn id="abstract" ATAU token class yang

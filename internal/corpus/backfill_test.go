@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/net/html"
+
 	"sinta-scraper/internal/sinta"
 	"sinta-scraper/internal/storage"
 )
@@ -130,6 +132,120 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// ── Test meta incremental P2-10/12 (opsi A, approve user 12 Des 2026) ──
+
+// parsePage = kerangka halaman → doc (pola html.Parse ekstraktor).
+func parsePage(t *testing.T, body string) *html.Node {
+	t.Helper()
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("html.Parse: %v", err)
+	}
+	return doc
+}
+
+func TestExtractLandingPagesDanAuthorMeta(t *testing.T) {
+	// Halaman OJS3: halaman + 2 penulis berpasangan institution.
+	doc := parsePage(t, page("X - Jurnal",
+		`<meta name="citation_firstpage" content="309">`+
+			`<meta name="citation_lastpage" content="333">`+
+			`<meta name="citation_author" content="Dr. Alpha">`+
+			`<meta name="citation_author_institution" content="Univ A">`+
+			`<meta name="citation_author" content="Beta Gamma">`+
+			`<meta name="citation_author_institution" content="Inst B">`))
+	if first, last := extractLandingPages(doc); first != "309" || last != "333" {
+		t.Errorf("pages = %q/%q — mau 309/333", first, last)
+	}
+	names, insts := extractAuthorMeta(doc)
+	if len(names) != 2 || names[0] != "Dr. Alpha" || names[1] != "Beta Gamma" {
+		t.Errorf("names = %v — mau [Dr. Alpha Beta Gamma]", names)
+	}
+	if len(insts) != 2 || insts[0] != "Univ A" || insts[1] != "Inst B" {
+		t.Errorf("insts = %v — mau [Univ A Inst B]", insts)
+	}
+
+	// Tanpa meta apa pun → kosong (jujur — caller tak menulis).
+	doc2 := parsePage(t, page("Kosong", `<p>konten</p>`))
+	if first, last := extractLandingPages(doc2); first != "" || last != "" {
+		t.Errorf("pages kosong = %q/%q — mau dua kosong", first, last)
+	}
+	if names, insts := extractAuthorMeta(doc2); len(names) != 0 || len(insts) != 0 {
+		t.Errorf("meta kosong = %v/%v — mau dua kosong", names, insts)
+	}
+
+	// Penulis ke-2 tanpa institution (OJS bisa tak mencetak) → insts
+	// lebih pendek — VERIFIKASI jumlah = tugas storage (bukan tebakan di sini).
+	doc3 := parsePage(t, page("Sebagian - Jurnal",
+		`<meta name="citation_author" content="Dr. Alpha">`+
+			`<meta name="citation_author_institution" content="Univ A">`+
+			`<meta name="citation_author" content="Beta Gamma">`))
+	if _, insts := extractAuthorMeta(doc3); len(insts) != 1 {
+		t.Errorf("insts sebagian = %v — mau 1 (yang tercetak saja)", insts)
+	}
+}
+
+// TestRunAbstractBackfillSimpanMetaLanding — e2e incremental: meta halaman
+// + afiliasi TERSIMPAN walau abstrak kosong (jalur simpan = sebelum return
+// kosong), nol GET tambahan (body dari GET yang memang terjadi).
+func TestRunAbstractBackfillSimpanMetaLanding(t *testing.T) {
+	st := seedBackfillDB(t)
+	// a1 diberi 2 penulis (REPLACE children — target akuntansi tak berubah).
+	if err := st.UpsertArticle(storage.ArticleRow{
+		JournalID: 1, RecordID: "a1", Title: "Stress Gear Design",
+		ArticleURL: "https://j.test/abs1", Language: LanguageUnknown,
+		KeywordsJSON: "[]", LicenseStatus: LicenseUnknown,
+		Source: storage.ArticleSourceCrossref, IsComplete: true,
+		Authors: []storage.AuthorRow{
+			{Name: "Dr. Alpha", Source: storage.ArticleSourceCrossref},
+			{Name: "Beta Gamma", Source: storage.ArticleSourceCrossref},
+		},
+	}); err != nil {
+		t.Fatalf("upsert a1 + authors: %v", err)
+	}
+
+	g := &mockGetter{}
+	g.set("https://j.test/abs1",
+		page("Stress Gear Design - Jurnal Teknik",
+			`<meta name="citation_abstract" content="`+absENFix+`">`+
+				`<meta name="citation_firstpage" content="309">`+
+				`<meta name="citation_lastpage" content="333">`+
+				`<meta name="citation_author" content="Dr. Alpha">`+
+				`<meta name="citation_author_institution" content="Univ A">`+
+				`<meta name="citation_author" content="Beta Gamma">`+
+				`<meta name="citation_author_institution" content="Inst B">`), 200)
+	// a3: abstrak KOSONG tapi punya halaman → meta tetap terisi.
+	g.set("https://j.test/abs3",
+		page("Artikel Tanpa Abstrak - Jurnal",
+			`<p>tanpa abstrak di mana pun</p><meta name="citation_firstpage" content="77">`), 200)
+	// abs2/abs4/abs5 tak di-set → 404 (tak ada body → tak ada meta).
+
+	cfg := StageConfig{Client: &syncGetter{g: g}, RetryDelay: 0, Workers: 2}
+	rep, err := RunAbstractBackfill(st, cfg)
+	if err != nil {
+		t.Fatalf("RunAbstractBackfill: %v", err)
+	}
+	// Akuntansi tetap SAMA seperti pola e2e (meta = sampingan, nol gangguan).
+	if rep.Filled != 1 || rep.Kosong != 1 || rep.NotFound != 3 {
+		t.Errorf("filled/kosong/notfound = %d/%d/%d — mau 1/1/3", rep.Filled, rep.Kosong, rep.NotFound)
+	}
+	if !rep.Verified {
+		t.Errorf("Verified = false (%s) — mau true (meta tak boleh mengubah akuntansi)", rep.VerifyMsg)
+	}
+
+	// a1: halaman + afiliasi terisi.
+	if first, last, err := st.ArticlePages(1, "a1"); err != nil || first != "309" || last != "333" {
+		t.Errorf("a1 pages = %q/%q err=%v — mau 309/333", first, last, err)
+	}
+	aff, err := st.AuthorAffiliations(1, "a1")
+	if err != nil || len(aff) != 2 || aff[0] != "Univ A" || aff[1] != "Inst B" {
+		t.Errorf("a1 aff = %v err=%v — mau [Univ A Inst B]", aff, err)
+	}
+	// a3: halaman terisi WALAU abstrak tetap kosong (bukti urutan simpan).
+	if first, _, err := st.ArticlePages(1, "a3"); err != nil || first != "77" {
+		t.Errorf("a3 page_first = %q err=%v — mau 77 (walau abstrak kosong)", first, err)
+	}
 }
 
 // ── Test stage e2e ───────────────────────────────────────────────────

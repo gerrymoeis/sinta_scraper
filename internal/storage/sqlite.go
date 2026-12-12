@@ -184,6 +184,12 @@ CREATE TABLE IF NOT EXISTS articles (
 	-- tak menyediakan (jujur) — OAI/DOAJ/landing tak punya angka ini.
 	citation_count  INTEGER,
 	reference_count INTEGER,
+	-- P2-10/12 (opsi A — approve user 12 Des 2026): halaman sitasi + skema
+	-- SEKARANG, isi incremental dari meta landing yang sudah di-GET (nol GET
+	-- massal — re-fetch ditolak). TEXT: halaman bisa "e12345"/"S1-S8".
+	-- NULL = belum pernah ter-GET meta (jujur, bukan 0/kosong palsu).
+	page_first      TEXT,
+	page_last       TEXT,
 	source         TEXT    NOT NULL,           -- oai|crossref|doaj|landing (C3b: API sbg primer bila OAI gagal)
 	is_complete    INTEGER NOT NULL DEFAULT 0, -- 1 = artikel terisi penuh utk scope vol
 	provenance     TEXT    NOT NULL DEFAULT '{}',
@@ -204,6 +210,10 @@ CREATE TABLE IF NOT EXISTS article_authors (
 	source     TEXT    NOT NULL, -- oai|crossref|doaj|landing (whitelist writer)
 	pos        INTEGER NOT NULL, -- 1-based per source
 	name       TEXT    NOT NULL,
+	-- P2-12 (opsi A — approve user 12 Des 2026): afiliasi penulis dari meta
+	-- landing citation_author_institution — hanya diisi bila urut nama
+	-- halaman ≡ urut name baris (verifikasi presisi, tak nebak urutan).
+	affiliation TEXT,
 	PRIMARY KEY (journal_id, record_id, source, pos)
 );
 -- subject bibliografis TERPISAH dari keywords_json (indeks TF-IDF) —
@@ -361,7 +371,43 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("gagal migrasi kolom meta P1 (counts): %w", err)
 	}
 
+	// P2-10/12 (opsi A — approve user 12 Des 2026): halaman sitasi +
+	// afiliasi penulis — kolom SEKARANG, isi incremental dari meta landing
+	// (nol GET massal; re-fetch ditolak). db kerja lama (freshC3) di-ALTER
+	// idempoten; db baru sudah punya lewat CREATE TABLE. Baris lama NULL
+	// jujur (tak ada tebakan).
+	if err := addPagesAffColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("gagal migrasi kolom halaman/afiliasi: %w", err)
+	}
+
 	return &Store{db: db}, nil
+}
+
+// addPagesAffColumns menambah kolom incremental P2-10/12 bila belum ada
+// (migrasi ALTER idempoten — pola addP1MetaColumns; approve user 12 Des
+// 2026). Nullable TANPA DEFAULT → baris lama = NULL jujur.
+func addPagesAffColumns(db *sql.DB) error {
+	for _, m := range []struct{ tabel, deklarasi string }{
+		{"articles", "page_first TEXT"},
+		{"articles", "page_last TEXT"},
+		{"article_authors", "affiliation TEXT"},
+	} {
+		kolom := strings.Fields(m.deklarasi)[0]
+		var n int
+		if err := db.QueryRow(
+			`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`,
+			m.tabel, kolom,
+		).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE ` + m.tabel + ` ADD COLUMN ` + m.deklarasi); err != nil {
+				return fmt.Errorf("ALTER %s.%s: %w", m.tabel, kolom, err)
+			}
+		}
+	}
+	return nil
 }
 
 // addC7AttrColumns menambah 2 kolom atribut C7 ke `articles` bila belum ada
