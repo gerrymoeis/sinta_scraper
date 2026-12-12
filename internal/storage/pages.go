@@ -3,7 +3,7 @@ package storage
 // ==== pages.go — incremental P2-10/12 (opsi A, approve user 12 Des 2026) ====
 //
 // Kolom page_first/page_last (articles) + affiliation (article_authors)
-// sudah ada via migrasi addPagesAffColumns; file ini = TULIS & BACA.
+// sudah ada via migrasi addIncColumns; file ini = TULIS & BACA.
 //
 // Prinsip (skala #1 Validitas):
 //   - SEMUA tulis COALESCE = NOL TIMPA — data lama tak pernah tertimpa;

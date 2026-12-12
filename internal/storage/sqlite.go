@@ -373,25 +373,28 @@ func Open(path string) (*Store, error) {
 
 	// P2-10/12 (opsi A — approve user 12 Des 2026): halaman sitasi +
 	// afiliasi penulis — kolom SEKARANG, isi incremental dari meta landing
-	// (nol GET massal; re-fetch ditolak). db kerja lama (freshC3) di-ALTER
-	// idempoten; db baru sudah punya lewat CREATE TABLE. Baris lama NULL
-	// jujur (tak ada tebakan).
-	if err := addPagesAffColumns(db); err != nil {
+	// (nol GET massal; re-fetch ditolak). T8 8A (approve 12 Des):
+	// abstract_status = tandai no_abstract (verifikasi, bukan hapus).
+	// db kerja lama (freshC3) di-ALTER idempoten; db baru sudah punya
+	// lewat CREATE TABLE. Baris lama NULL jujur (tak ada tebakan).
+	if err := addIncColumns(db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("gagal migrasi kolom halaman/afiliasi: %w", err)
+		return nil, fmt.Errorf("gagal migrasi kolom incremental 1A/8A: %w", err)
 	}
 
 	return &Store{db: db}, nil
 }
 
-// addPagesAffColumns menambah kolom incremental P2-10/12 bila belum ada
-// (migrasi ALTER idempoten — pola addP1MetaColumns; approve user 12 Des
-// 2026). Nullable TANPA DEFAULT → baris lama = NULL jujur.
-func addPagesAffColumns(db *sql.DB) error {
+// addIncColumns menambah kolom incremental 1A (halaman/afiliasi) + 8A
+// (abstract_status) bila belum ada (migrasi ALTER idempoten — pola
+// addP1MetaColumns; approve user 12 Des 2026). Nullable TANPA DEFAULT →
+// baris lama = NULL jujur.
+func addIncColumns(db *sql.DB) error {
 	for _, m := range []struct{ tabel, deklarasi string }{
 		{"articles", "page_first TEXT"},
 		{"articles", "page_last TEXT"},
 		{"article_authors", "affiliation TEXT"},
+		{"articles", "abstract_status TEXT"},
 	} {
 		kolom := strings.Fields(m.deklarasi)[0]
 		var n int

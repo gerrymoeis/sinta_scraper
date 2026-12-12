@@ -383,8 +383,11 @@ func (s *Store) UpdateArticleAbstract(id int64, absID, absEN string) (int64, err
 	if (absID == "") == (absEN == "") {
 		return 0, fmt.Errorf("articles: update abstrak id %d butuh tepat SATU kolom terisi (id=%q en=%q)", id, absID, absEN)
 	}
+	// abstract_status ikut di-CLEAR (8A): abstrak terisi → 'no_abstract'
+	// batal otomatis (konsekuensi jujur — tak pernah ada baris abstrak+
+	// bertanda).
 	res, err := s.db.Exec(`
-		UPDATE articles SET abstract_id = ?, abstract_en = ?
+		UPDATE articles SET abstract_id = ?, abstract_en = ?, abstract_status = NULL
 		WHERE id = ? AND abstract_id IS NULL AND abstract_en IS NULL`,
 		nilIfEmpty(absID), nilIfEmpty(absEN), id)
 	if err != nil {
@@ -397,6 +400,57 @@ func (s *Store) UpdateArticleAbstract(id int64, absID, absEN string) (int64, err
 	return n, nil
 }
 
+// MarkNoAbstract = T8/8A (approve user 12 Des 2026): tandai artikel
+// TERBUKTI tanpa abstrak — verifikasi sampel 8A (st=200, halaman utuh,
+// extractor lolos aturan menolak) · TANPA penghapusan data (9A: tambah,
+// jangan kurangi). Guard jujur per baris: abstrak harus NULL (baris
+// ber-abstrak DITOLAK) + status harus NULL (idempoten — rerun = 0).
+// Return baris tertanda (caller menghitung, bukan error).
+func (s *Store) MarkNoAbstract(ids []int64) (int64, error) {
+	return s.MarkNoAbstractValue(ids, "no_abstract")
+}
+
+// MarkNoAbstractValue = inti MarkNoAbstract dgn nilai eksplisit — guard
+// whitelist nilai DITOLAK SEBELUM menyentuh DB (pola whitelist writer).
+func (s *Store) MarkNoAbstractValue(ids []int64, nilai string) (int64, error) {
+	if nilai != "no_abstract" {
+		return 0, fmt.Errorf("articles: abstract_status %q di luar whitelist ('no_abstract')", nilai)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	var total int64
+	// Batch kecil (SQLite limit variabel default 999) — deterministik urut id.
+	for i := 0; i < len(ids); i += 500 {
+		end := i + 500
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[i:end]
+		ph := strings.Repeat("?,", len(chunk))
+		ph = ph[:len(ph)-1]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, nilai)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		res, err := s.db.Exec(`
+			UPDATE articles SET abstract_status = ?
+			WHERE id IN (`+ph+`)
+			  AND abstract_id IS NULL AND abstract_en IS NULL
+			  AND abstract_status IS NULL`, args...)
+		if err != nil {
+			return total, fmt.Errorf("articles: tandai no_abstract: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, fmt.Errorf("articles: tandai no_abstract rows: %w", err)
+		}
+		total += n
+	}
+	return total, nil
+}
+
 // AbstractTarget = 1 baris kandidat backfill abstrak A5 (doc 47 §7).
 type AbstractTarget struct {
 	ID         int64
@@ -407,7 +461,9 @@ type AbstractTarget struct {
 
 // AbstractBackfillTargets = kandidat A5: kedua abstract NULL + punya URL +
 // BUKAN source=oai (A1 10 Des 2026: baris oai tanpa abstrak terbukti
-// sumbernya kosong / non-artikel → urusan fase pembersihan §8). Urut id
+// sumbernya kosong / non-artikel → urusan fase pembersihan §8) +
+// BUKAN bertanda no_abstract (8A: baris terverifikasi kosong tak di-GET
+// ulang sia-sia — eliminasi, bukan penghapusan data). Urut id
 // (determinisme). Pemanggil stage A5 memanggil ULANG untuk verifikasi:
 // sisa == target − filled (tulisan di luar run ini = ketidakcocokan → jujur).
 func (s *Store) AbstractBackfillTargets() ([]AbstractTarget, error) {
@@ -416,6 +472,7 @@ func (s *Store) AbstractBackfillTargets() ([]AbstractTarget, error) {
 		WHERE abstract_id IS NULL AND abstract_en IS NULL
 		  AND article_url IS NOT NULL AND article_url != ''
 		  AND source != 'oai'
+		  AND (abstract_status IS NULL OR abstract_status != 'no_abstract')
 		ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("articles: kandidat backfill abstrak: %w", err)
