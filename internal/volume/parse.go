@@ -6,6 +6,7 @@ package volume
 
 import (
 	"encoding/json"
+	"html"
 	"regexp"
 	"sort"
 	"strconv"
@@ -397,7 +398,14 @@ func monthFrom(low string) int64 {
 
 // absURL: href absolut → pakai; "/x" → origin(base)+x; relatif → dirname(base)+x.
 // (P4 buktikan href archive utamanya absolut — fallback utk theme lain.)
+// Sub-C3 (approve user 13 Des 2026): entitas HTML di-decode DULU (standar
+// HTML — nilai atribut = hasil decode; j732-case `&quot;` literal di href
+// sidebar OJS → 404). Satu funnel utk semua pemanggil (ParseArchiveIssues,
+// nextOffset, findArchive); `&amp;` query ikut beres — patch ad-hoc
+// ReplaceAll di nextOffset jadi subsumed. `%..` (percent-encoding) tak
+// disentuh — html.UnescapeString hanya entitas `&...;`.
 func absURL(base, href string) string {
+	href = html.UnescapeString(href)
 	if strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://") {
 		return href
 	}

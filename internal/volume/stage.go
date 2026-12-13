@@ -534,7 +534,9 @@ func nextOffset(body, current string) string {
 		}
 		v, _ := strconv.Atoi(om[1])
 		if v > cur && (bestVal < 0 || v < bestVal) {
-			if u := absURL(current, strings.ReplaceAll(href, "&amp;", "&")); u != "" &&
+			// entitas href di-decode di absURL (sub-C3 — ReplaceAll ad-hoc
+			// lama subsumed; decode dulu, baru banding host)
+			if u := absURL(current, href); u != "" &&
 				urlHost(u) == urlHost(current) {
 				best, bestVal = u, v
 			}

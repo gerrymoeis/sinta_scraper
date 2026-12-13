@@ -764,3 +764,57 @@ func TestParseArchiveIssuesC3_FixtureNyata(t *testing.T) {
 		}
 	}
 }
+
+// TestAbsURLUnescape — sub-C3 (approve user 13 Des 2026): entitas HTML dalam
+// href wajib di-decode (standar HTML: nilai atribut SELALU entity-decoded —
+// nilai yang dilihat browser). Bukti nyata: j732 (ijbiotech UGM) anchor
+// sidebar OJS href="/public/journals/61/&quot;/ijbiotech/issue/view/6064"
+// tersimpan LITERAL &quot; → 404. `&amp;` di query = pola umum OJS (di
+// nextOffset sudah ada patch ad-hoc ReplaceAll — bukti masalah nyata).
+// Fix di SATU tempat = funnel absURL (dipakai ParseArchiveIssues, nextOffset,
+// findArchive). `%26...%3B` (percent-encoded) TAK disentuh — UnescapeString
+// hanya entitas `&...;`.
+func TestAbsURLUnescape(t *testing.T) {
+	cases := []struct{ name, base, href, want string }{
+		{"quot absolut (j732-case)", "https://j.example.org/index.php/x/issue/archive",
+			"https://j.example.org/public/journals/61/&quot;/ijbiotech/issue/view/6064",
+			`https://j.example.org/public/journals/61/"/ijbiotech/issue/view/6064`},
+		{"amp di query", "https://j.example.org/index.php/x/issue/view/1",
+			"https://j.example.org/index.php/x/issue/view/1?offset=2&amp;foo=1",
+			"https://j.example.org/index.php/x/issue/view/1?offset=2&foo=1"},
+		{"root-relative quot", "https://j.example.org/ijbiotech/issue/archive",
+			"/public/journals/61/&quot;/ijbiotech/issue/view/6064",
+			`https://j.example.org/public/journals/61/"/ijbiotech/issue/view/6064`},
+		{"normal tanpa entitas tak disentuh", "https://j.example.org/a/b/issue/archive",
+			"https://j.example.org/a/issue/view/9",
+			"https://j.example.org/a/issue/view/9"},
+		{"percent-encoded literal TAK diubah", "https://j.example.org/a/issue/archive",
+			"https://j.example.org/a/%26quot%3B/issue/view/9",
+			"https://j.example.org/a/%26quot%3B/issue/view/9"},
+	}
+	for _, tc := range cases {
+		if got := absURL(tc.base, tc.href); got != tc.want {
+			t.Errorf("%s: absURL = %q, mau %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestParseArchiveIssuesUnescapeHref — integrasi: anchor sidebar j732 utuh
+// (regex reArchiveHref tak terpotong — &quot; bukan tanda kutip literal)
+// → IssueURL hasil decode entitas.
+func TestParseArchiveIssuesUnescapeHref(t *testing.T) {
+	page := `<div class="issue-summary">
+  <a href="/public/journals/61/&quot;/ijbiotech/issue/view/6064">Vol 31, No 3 (2026)</a>
+</div>`
+	got := ParseArchiveIssues(page, "https://j.example.org/ijbiotech/issue/archive")
+	if len(got) != 1 {
+		t.Fatalf("count = %d, mau 1", len(got))
+	}
+	want := `https://j.example.org/public/journals/61/"/ijbiotech/issue/view/6064`
+	if got[0].IssueURL != want {
+		t.Errorf("issue_url = %q, mau %q", got[0].IssueURL, want)
+	}
+	if got[0].Vol != 31 || got[0].No != 3 || got[0].Year != 2026 {
+		t.Errorf("vol/no/yr = %d/%d/%d, mau 31/3/2026 (%+v)", got[0].Vol, got[0].No, got[0].Year, got[0])
+	}
+}
