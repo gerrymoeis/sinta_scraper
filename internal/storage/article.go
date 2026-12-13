@@ -240,11 +240,18 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 			keywords_json = excluded.keywords_json,
 			license_status = excluded.license_status,
 			license_url = excluded.license_url,
-			oa_status = excluded.oa_status,
+			-- 2A (approve user 13 Des 2026): guard nol-timpa oa_status +
+			-- provenance (pola COALESCE year 6C / guard C2 / oaprobe apply
+			-- WHERE unknown) — rerun TAK BOLEH menurunkan bukti akses
+			-- (probe %PDF / embargo) balik ke unknown; jejak bukti ikut
+			-- bertahan. Baris unknown tetap bisa diisi (fill-only).
+			oa_status = CASE WHEN articles.oa_status = 'unknown'
+				THEN excluded.oa_status ELSE articles.oa_status END,
+			provenance = CASE WHEN articles.oa_status = 'unknown'
+				THEN excluded.provenance ELSE articles.provenance END,
 			license_type = excluded.license_type,
 			source = excluded.source,
 			is_complete = excluded.is_complete,
-			provenance = excluded.provenance,
 			retrieved_at = excluded.retrieved_at,
 			citation_count = excluded.citation_count,
 			reference_count = excluded.reference_count`,

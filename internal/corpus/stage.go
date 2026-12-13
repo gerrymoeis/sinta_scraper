@@ -827,7 +827,16 @@ func deriveArticle(t *storage.CorpusTarget, rec OAIRecord, works CrossrefWorks,
 	// sini) → free dgn jejak oa_src=derived_license. ATURAN LAMA "CC-saja
 	// bukan bukti gratis (hybrid)" DIGANTI utk kasus unknown-saja (keputusan
 	// Q6 FINAL doc 47 §6) — bukti langsung TIDAK ditimpa.
-	if oa == OAUnknown && strings.HasPrefix(licType, "CC") {
+	//
+	// 2A (approve user 13 Des 2026): + jalur GAGAL-tebak-jenis — URL CC
+	// ROOT ("https://creativecommons.org/", tanpa /licenses/<kind>/) bikin
+	// LicenseTypeFromURL→unknown → prefix "CC" tak kena → 70 baris nyata
+	// bocor (fakta recon: license_src=crossref · license_status=open ·
+	// oa=unknown). URL creativecommons.org = domain lisensi CC sendiri →
+	// izin baca gratis (semua varian CC boleh dibaca — NC/ND soal
+	// remix/usaha). license_type TETAP unknown (jenis jujur tak ditebak).
+	if oa == OAUnknown && (strings.HasPrefix(licType, "CC") ||
+		strings.Contains(strings.ToLower(licURL), "creativecommons.org")) {
 		oa, oaSrc = OAFree, "derived_license"
 	}
 
