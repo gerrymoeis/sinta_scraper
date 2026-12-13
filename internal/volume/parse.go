@@ -47,15 +47,24 @@ var (
 	// Baris issue archive: teks anchor link issue/view/<id>. G6: (?s) — anchor
 	// multi-line tetap terbaca (non-greedy stop di </a> pertama).
 	reArchiveHref = regexp.MustCompile(`(?is)href="([^"]*issue/view/(\d+))"[^>]*>(.*?)</a>`)
-	reVol         = regexp.MustCompile(`(?i)\bvol(?:ume)?\.?\s*(\d{1,4})`)
+	// reVol (C3): `[\s.]*` — titik GANDA ikut dilewati ("Vol.. 13" pola-B
+	// j760; lama `\.?\s*` berhenti di titik kedua → vol=0).
+	reVol = regexp.MustCompile(`(?i)\bvol(?:ume)?[\s.]*(\d{1,4})`)
+	// reVolRoman (C3): fallback angka ROMAWI bila reVol gagal (j26-case
+	// "Vol. XVII, No. 1, Agustus 2017"). Hanya dipanggil saat vol arab=0.
+	reVolRoman = regexp.MustCompile(`(?i)\bvol(?:ume)?[\s.]*([IVXLCDM]+)\b`)
 	// reNo: pola "No."/"Nomor" + "Issue" (K2 fix 1 Des 2026 — j6008-case
 	// "VOLUME 9 ISSUE 2, DECEMBER 2026"). \d{1,3}\b menolak 4-digit: teks
 	// "issue 2020" TIDAK jadi no (boundary setelah digit ke-4 gagal).
-	reNo      = regexp.MustCompile(`(?i)\b(?:no(?:mber|mr)?|issue)\.?\s*(\d{1,3})\b`)
-	reYear    = regexp.MustCompile(`\b((?:19|20)\d{2})\b`)
-	reTag     = regexp.MustCompile(`<[^>]+>`)
-	reSpace   = regexp.MustCompile(`\s+`)
-	reH2Close = regexp.MustCompile(`(?i)</h2>`) // batas konteks anchor (Fix-B)
+	reNo          = regexp.MustCompile(`(?i)\b(?:no(?:mber|mr)?|issue)\.?\s*(\d{1,3})\b`)
+	reYear        = regexp.MustCompile(`\b((?:19|20)\d{2})\b`)
+	reTag         = regexp.MustCompile(`<[^>]+>`)
+	reSpace       = regexp.MustCompile(`\s+`)
+	reHeadingOpen = regexp.MustCompile(`(?i)<h[1-6][^>]*>`) // batas konteks mundur (C3)
+	// reAnchorTag (C3): tag <a ... href="...issue/view/<id>..."> UTUH — batas
+	// konteks maju (potong SEBELUM anchor berikutnya, termasuk anchor href
+	// sama utk cover<->judul) & penanda "anchor issue sebelumnya" (mundur).
+	reAnchorTag = regexp.MustCompile(`(?is)<a[^>]*href="[^"]*issue/view/\d+[^"]*"[^>]*>`)
 )
 
 // bulanID = kamus bulan (Indonesia + Inggris) utk parse baris archive.
@@ -78,8 +87,11 @@ var bulanID = map[string]int64{
 // Fix-B (approve 1 Des 2026): per URL dipilih anchor TERBAIK (skor), bukan
 // first-wins — template OJS punya 2 anchor utk href sama: cover <img> (teks
 // kosong — j679/j1305/j6008-case; dedupe lama simpan yang pertama → vol/no/
-// year=0 semua) vs judul. Teks kandidat = isi anchor + konteks s/d </h2>
-// (menangkap sibling <div class="series">Vol. X No. Y (T)</div> — j679-case).
+// year=0 semua) vs judul.
+// C3 (approve 13 Des 2026): konteks baris = MAJU s/d anchor issue/view
+// berikutnya (cap 500) + MUNDUR dari heading milik-sendiri (cap 400) — teks
+// = inner + bwd + fwd (label-menang; katalog pola G2 di test C3). Vol romawi
+// = fallback; bulan = posisi-teks pertama (deterministik).
 func ParseArchiveIssues(body, base string) []ArchiveIssue {
 	type kandidat struct {
 		iss   ArchiveIssue
@@ -93,20 +105,15 @@ func ParseArchiveIssues(body, base string) []ArchiveIssue {
 		if strings.Contains(strings.ToLower(u), "issue/archive") {
 			continue
 		}
-		text := strings.TrimSpace(stripHTML(inner) + " " + stripHTML(anchorContext(body, m[1])))
+		bwd, fwd := issueContext(body, m[0], m[1])
+		text := strings.TrimSpace(stripHTML(inner) + " " + stripHTML(bwd) + " " + stripHTML(fwd))
 		iss := ArchiveIssue{IssueURL: u, TextRaw: text}
-		iss.Vol = firstInt(reVol, text)
+		iss.Vol = firstVol(text)
 		iss.No = firstInt(reNo, text)
 		if y := firstInt(reYear, text); y != 0 {
 			iss.Year = y
 		}
-		low := strings.ToLower(text)
-		for k, mn := range bulanID {
-			if strings.Contains(low, k) {
-				iss.Month = mn
-				break
-			}
-		}
+		iss.Month = monthFrom(strings.ToLower(text))
 		score := 0
 		if !strings.Contains(strings.ToLower(inner), "<img") {
 			score += 8 // anchor teks-nyata (judul) menang atas cover <img>
@@ -136,25 +143,75 @@ func ParseArchiveIssues(body, base string) []ArchiveIssue {
 	return out
 }
 
-// anchorContext = konteks SETELAH </a> hingga </h2> pertama (maks 400 char) —
-// menangkap teks sibling sesudah anchor (div.series "Vol. X No. Y (T)",
-// j679/j1305-case). Tanpa </h2> dlm 400 char → kosong (nav-link j1278-case:
-// menu jauh dari h2 — konteks terlalu jauh = risiko false-parse tahun/vol
-// dari kartu lain).
-func anchorContext(body string, end int) string {
-	const maxCtx = 400
-	lim := end + maxCtx
+// issueContext (C3 — katalog pola G2 recon 13 Des 2026) = konteks baris
+// issue di SEKITAR anchor [start..end] (start = posisi href=, end = sesudah
+// </a>):
+//
+//   - fwd (maju): batas pertama dari (tag <a...issue/view> berikutnya,
+//     heading <h[1-6]> berikutnya) dalam 900 char — keduanya menandai awal
+//     kartu BARU (series pola-B kartu berikutnya ADA SEBELUM anchor-nya →
+//     wajib berhenti di pembungkus, jangan di anchor saja). Tanpa keduanya
+//     dalam 900 → cap konservatif 500. Menangkap series/terbitan SESUDAH
+//     </a> (pola A/A'/C/D/E) + <time> (pola F).
+//   - bwd (mundur): dari akhir heading <h[1-6]> milik-SENDIRI (heading
+//     terakhir SETELAH </a> anchor issue sebelumnya — milik kartu ini) s/d
+//     SEBELUM tag <a pembuka anchor ini (start=href; potong di "<" agar
+//     tag utuh ke-strip — tanpa ini "class=...summary..." bocor jadi teks).
+//     Tanpa heading begitu → bwd kosong (nol bocor kartu sebelumnya).
+//     Menangkap series SEBELUM anchor (pola B — j760 "Vol.. 13").
+//
+// Tanpa </h2>-segera (Fix-B lama): pola C/D/E justru punya heading berbeda
+// (h3/h5/tanpa heading) → konteks lama kosong = blind spot G2.
+func issueContext(body string, start, end int) (bwd, fwd string) {
+	// maju: batas = awal kartu berikutnya (anchor issue / heading), cap 900.
+	lim := end + 900
 	if lim > len(body) {
 		lim = len(body)
 	}
-	if end >= lim {
-		return ""
+	if end < lim {
+		seg := body[end:lim]
+		cut := -1
+		if loc := reAnchorTag.FindStringIndex(seg); loc != nil {
+			cut = loc[0]
+		}
+		if loc := reHeadingOpen.FindStringIndex(seg); loc != nil && (cut < 0 || loc[0] < cut) {
+			cut = loc[0]
+		}
+		if cut >= 0 {
+			lim = end + cut
+		} else if end+500 < lim {
+			lim = end + 500 // tak ada pembatas kartu dlm 900 → jarak jauh = cap
+		}
+		fwd = body[end:lim]
 	}
-	seg := body[end:lim]
-	if loc := reH2Close.FindStringIndex(seg); loc != nil {
-		return seg[:loc[0]]
+	// mundur: heading terakhir SETELAH akhir anchor issue sebelumnya.
+	prevEnd := 0
+	if ms := reArchiveHref.FindAllStringSubmatchIndex(body[:start], -1); len(ms) > 0 {
+		prevEnd = ms[len(ms)-1][1] // sesudah </a> anchor issue sebelumnya
 	}
-	return ""
+	headEnd := -1
+	for _, loc := range reHeadingOpen.FindAllStringIndex(body[prevEnd:start], -1) {
+		headEnd = prevEnd + loc[1] // ambil yang TERAKHIR (milik kartu ini)
+	}
+	if headEnd >= 0 {
+		// berhenti SEBELUM tag <a pembuka anchor ini (start = posisi href=;
+		// "<" terakhir sebelumnya = pembuka <a — antara <a dan href tak ada
+		// "<" lain).
+		lo := start - 200
+		if lo < 0 {
+			lo = 0
+		}
+		if i := strings.LastIndex(body[lo:start], "<"); i >= 0 {
+			start = lo + i
+		}
+		if cap400 := start - 400; headEnd < cap400 {
+			headEnd = cap400
+		}
+		if headEnd < start {
+			bwd = body[headEnd:start]
+		}
+	}
+	return bwd, fwd
 }
 
 // ParseCrossref mengekstrak agregat (vol,issue) dari response Crossref works
@@ -284,6 +341,58 @@ func firstInt(re *regexp.Regexp, s string) int64 {
 		}
 	}
 	return 0
+}
+
+// firstVol (C3): vol arab dulu; GAGAL → fallback angka ROMAWI (j26-case
+// "Vol. XVII" → 17). "Vol. 0" (j1010 eksplisit) → arab 0 → roman tak match
+// → 0 (tetap jujur). Hasil romawi di-cap ≤999 (di luar = aneh → 0 jujur).
+func firstVol(s string) int64 {
+	if n := firstInt(reVol, s); n != 0 {
+		return n
+	}
+	m := reVolRoman.FindStringSubmatch(s)
+	if m == nil {
+		return 0
+	}
+	return romanToInt(m[1])
+}
+
+// romanToInt = angka ROMAWI → int64 (algoritma kanan-ke-kiri; I<V<X<L<C<D<M).
+// HURUF BESAR-kan dulu (reVolRoman (?i) bisa match huruf kecil).
+func romanToInt(s string) int64 {
+	s = strings.ToUpper(s)
+	vals := map[byte]int64{'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}
+	var total, prev int64
+	for i := len(s) - 1; i >= 0; i-- {
+		v, ok := vals[s[i]]
+		if !ok {
+			return 0
+		}
+		if v < prev {
+			total -= v
+		} else {
+			total += v
+			prev = v
+		}
+	}
+	if total <= 0 || total > 999 {
+		return 0
+	}
+	return total
+}
+
+// monthFrom (C3): bulan dari posisi-teks PALING AWAL — map-order Go random
+// (lama: `for k := range bulanID` + break = bulan NONDETERMINISTIK bila 1
+// baris memuat ≥2 nama bulan; C3 menambah konteks fwd → mungkin 2 nama).
+// Alias dgn bulan sama ("des"/"desember") → nilai identik, tie aman.
+func monthFrom(low string) int64 {
+	best, bestPos := int64(0), -1
+	for k, mn := range bulanID {
+		if p := strings.Index(low, k); p >= 0 && (bestPos < 0 || p < bestPos) {
+			best, bestPos = mn, p
+		}
+	}
+	return best
 }
 
 // absURL: href absolut → pakai; "/x" → origin(base)+x; relatif → dirname(base)+x.

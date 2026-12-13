@@ -2,6 +2,8 @@ package volume
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -643,5 +645,122 @@ func TestParseArchiveIssuesNavSebelumListing(t *testing.T) {
 	}
 	if got[0].Vol != 13 || got[0].No != 1 || got[0].Year != 2027 {
 		t.Errorf("got %+v — mau Vol13 No1 Year2027 (listing menang atas nav)", got[0])
+	}
+}
+
+// ---- C3 (approve user 13 Des 2026): konteks baris archive = batas anchor ----
+// Katalog pola G2 hasil recon 13 Des 2026 — 12 fixture halaman archive NYATA
+// (testdata/recon, di-fetch 13 Des 2026):
+//
+//	A    j711   series dlm <h5> sesudah </a> (+ dup skema http nav = vol0 jujur)
+//	A'   j10818/j5676 series dlm <h4> sesudah </a>, judul anchor generik
+//	B    j760   series SEBELUM anchor dlm <h2> — "Vol.. 13" titik-ganda
+//	C    j806   series <div> luar sesudah </a>, heading <h3> (anchor bungkus h3)
+//	D    j12529 </h2> tepat sesudah </a>, series <p> di luar heading
+//	E    j9155  series tanpa heading sama sekali
+//	F    j10841 nol teks vol di halaman (vol0 JUJUR) — thn/bln dari <time>
+//	G    j814/j3997 in-press tanpa vol (vol0 jujur)
+//	H    j26    angka ROMAWI "Vol. XVII" + "Edisi Khusus" tanpa vol (vol0 jujur)
+//	H    j1010  "Vol. 0 No. 0" eksplisit (vol0 jujur — penandaan VALENSI)
+//
+// Desain C3: konteks = (a) MAJU s/d anchor <a...issue/view> berikutnya (cap
+// 500 char) — menangkap series/terbitan sesudah </a>; (b) MUNDUR dari akhir
+// heading <h[1-6]> milik-sendiri (heading terakhir setelah </a> issue
+// sebelumnya; cap 400 char) — menangkap series sebelum anchor (pola B); teks
+// = inner + bwd + fwd (urutan: label-menang). Vol romawi = fallback bila vol
+// arab gagal. Bulan = posisi-teks pertama (deterministik; map-order lama
+// random bila 2+ nama bulan dalam 1 baris).
+func TestParseArchiveIssuesC3_FixtureNyata(t *testing.T) {
+	cases := []struct {
+		file  string
+		total int
+		vol0  int
+		want  map[string][4]int64 // suffix URL → {vol,no,year,month}; month -1 = lewati
+	}{
+		{file: "j711-archive.html", total: 26, vol0: 1, want: map[string][4]int64{
+			"/issue/view/57": {27, 1, 2027, 3},
+		}},
+		{file: "j760-archive.html", total: 19, vol0: 1, want: map[string][4]int64{
+			"/issue/view/2112": {13, 1, 2027, 12},
+			"/issue/view/1409": {0, 0, 2023, 1},
+		}},
+		{file: "j806-archive.html", total: 25, vol0: 0, want: map[string][4]int64{
+			"/issue/view/55": {14, 3, 2026, 12},
+		}},
+		{file: "j9155-archive.html", total: 26, vol0: 1, want: map[string][4]int64{
+			"/issue/view/50": {30, 1, 2026, 6},
+			"/issue/view/44": {0, 0, 0, 0},
+		}},
+		{file: "j10841-archive.html", total: 18, vol0: 18, want: map[string][4]int64{
+			"/issue/view/20": {0, 0, 2026, 9},
+		}},
+		{file: "j12529-archive.html", total: 12, vol0: 0, want: map[string][4]int64{
+			"/issue/view/22": {6, 2, 2026, 10},
+		}},
+		{file: "j10818-archive.html", total: 14, vol0: 0, want: map[string][4]int64{
+			"/issue/view/670": {6, 2, 2026, -1},
+			"/issue/view/559": {4, 3, 2024, -1},
+			"/issue/view/484": {3, 3, 2023, -1},
+		}},
+		{file: "j814-archive.html", total: 35, vol0: 1, want: map[string][4]int64{
+			"/issue/view/14": {0, 0, 2026, -1},
+		}},
+		{file: "j3997-archive.html", total: 10, vol0: 1, want: map[string][4]int64{
+			"/issue/view/2134": {0, 0, 2026, -1},
+		}},
+		{file: "j26-archive.html", total: 56, vol0: 1, want: map[string][4]int64{
+			"/issue/view/1019": {17, 1, 2017, 8},
+			"/issue/view/689":  {4, 2, 2005, 1},
+			"/issue/view/681":  {5, 1, 2005, 8},
+			"/issue/view/2213": {26, 1, 2027, -1},
+			"/issue/view/231":  {0, 0, 2010, 12},
+		}},
+		{file: "j1010-archive.html", total: 25, vol0: 4, want: map[string][4]int64{
+			"/issue/view/603":  {0, 0, 2017, 0},
+			"/issue/view/2397": {12, 2, 2026, -1},
+		}},
+		{file: "j5676-archive.html", total: 25, vol0: 0, want: map[string][4]int64{
+			"/issue/view/711": {9, 3, 2026, 9},
+		}},
+	}
+	for _, tc := range cases {
+		body, err := os.ReadFile(filepath.Join("testdata", "recon", tc.file))
+		if err != nil {
+			t.Fatalf("%s: baca fixture: %v", tc.file, err)
+		}
+		got := ParseArchiveIssues(string(body), "https://example.invalid/index.php/x/issue/archive")
+		if len(got) != tc.total {
+			t.Errorf("%s: total = %d, mau %d", tc.file, len(got), tc.total)
+		}
+		n0 := 0
+		for _, g := range got {
+			if g.Vol == 0 {
+				n0++
+			}
+		}
+		if n0 != tc.vol0 {
+			t.Errorf("%s: vol0 = %d, mau %d (0 = jujur: halaman tak punya teks vol)", tc.file, n0, tc.vol0)
+		}
+		for suffix, want := range tc.want {
+			var row *ArchiveIssue
+			for i := range got {
+				if strings.HasSuffix(got[i].IssueURL, suffix) {
+					row = &got[i]
+					break
+				}
+			}
+			if row == nil {
+				t.Errorf("%s: baris %s tak ada", tc.file, suffix)
+				continue
+			}
+			if row.Vol != want[0] || row.No != want[1] || row.Year != want[2] {
+				t.Errorf("%s %s: vol/no/yr = %d/%d/%d, mau %d/%d/%d (text=%q)",
+					tc.file, suffix, row.Vol, row.No, row.Year, want[0], want[1], want[2], row.TextRaw)
+			}
+			if want[3] >= 0 && row.Month != want[3] {
+				t.Errorf("%s %s: month = %d, mau %d (text=%q)",
+					tc.file, suffix, row.Month, want[3], row.TextRaw)
+			}
+		}
 	}
 }
