@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Fungsi stage `corpus` (doc 43 §5 — spec di-approve user 14 Okt):
@@ -266,7 +267,18 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 			-- (nilai non-NULL menang = koreksi Crossref sah; NULL tak
 			-- pernah menghapus halaman lama dari run sebelumnya).
 			page_first = COALESCE(excluded.page_first, articles.page_first),
-			page_last = COALESCE(excluded.page_last, articles.page_last)`,
+			page_last = COALESCE(excluded.page_last, articles.page_last),
+			-- S3 (spec v2.1 — keputusan user 15 Des: ATURAN ASIMETRIS):
+			-- abstrak BARU terisi >50 → CLEAR 'no_abstract' (IFF sisi
+			-- terisi→NULL; baris bertanda 8A yg kini ber-abstrak tak lagi
+			-- boleh tertanda); abstrak kosong → status LAMA dipertahankan
+			-- ('no_abstract' verifikasi 8A bertahan; NULL = belum dinilai
+			-- → target A5 tetap hidup). INSERT baru = default NULL (belum
+			-- dinilai). length() = karakter (rune) — identik dgn
+			-- abstractKosong di Go.
+			abstract_status = CASE WHEN COALESCE(length(excluded.abstract_id),0) > 50
+				OR COALESCE(length(excluded.abstract_en),0) > 50
+				THEN NULL ELSE abstract_status END`,
 		a.JournalID, a.RecordID, intOrZero(a.VolumeNo), intOrZero(a.IssueNo),
 		intOrZero(a.Year), a.Title, nilIfEmpty(a.DOI), a.ArticleURL,
 		nilIfEmpty(a.AbstractID), nilIfEmpty(a.AbstractEN), a.Language,
@@ -407,6 +419,32 @@ func (s *Store) UpdateArticleKeywords(journalID int64, recordID, keywordsJSON, p
 	return nil
 }
 
+// ==== S3 (spesifikasi scraper v2.1 — kontrak 14 Des 2026; rekonsiliasi
+// keputusan user 15 Des: ATURAN ASIMETRIS vs mekanisme A5/8A) ====
+//
+// Aturan tunggal "kosong": abstrak = NULL ("" di Go) ATAU ≤50 karakter
+// (rune — identik dgn length() SQLite). Slogan pendek ("Cover and Table
+// of Content" — 4 baris di raw) = kosong, bukan abstrak. Asimetris:
+// sisi "terisi → NULL" dijaga PENUH (semua jalur tulis); sisi "kosong →
+// 'no_abstract'" hanya oleh mekanisme verifikasi (MarkNoAbstract) —
+// supaya INSERT tetap "belum dinilai" (target A5 hidup) & bukti 8A
+// (yang sudah bertanda) tak hilang artinya.
+
+// abstractKosong = apakah 1 kolom abstrak dianggap kosong (≤50 char).
+func abstractKosong(s string) bool {
+	return utf8.RuneCountInString(s) <= 50
+}
+
+// abstractStatusBaru = aturan IFF utk nilai DITULIS lewat jalur "isi
+// abstrak" (UpdateArticleAbstract): kedua kolom kosong → 'no_abstract';
+// selain itu → "" (= NULL di writer).
+func abstractStatusBaru(absID, absEN string) string {
+	if abstractKosong(absID) && abstractKosong(absEN) {
+		return "no_abstract"
+	}
+	return ""
+}
+
 // UpdateArticleAbstract = A5 backfill (doc 47 §7 Tahap A5): isi abstract_id/
 // abstract_en dari landing HANYA bila kedua kolom masih NULL — guard di
 // WHERE tak pernah menimpa data sumber (rerun idempoten). Catatan urutan:
@@ -414,17 +452,20 @@ func (s *Store) UpdateArticleKeywords(journalID int64, recordID, keywordsJSON, p
 // abstract_id = excluded.abstract_id) → A5 wajib dijalankan SETELAH pass
 // corpus. Return baris kena: 1 = terisi · 0 = sudah terisi / id tak ada
 // (jujur — caller menghitung, bukan error).
+// S3 (spec v2.1): status ikut aturan atas nilai baru — teks ≤50 (masih
+// "kosong") → 'no_abstract'; >50 (abstrak sah) → NULL (clear, pola 8A).
 func (s *Store) UpdateArticleAbstract(id int64, absID, absEN string) (int64, error) {
 	if (absID == "") == (absEN == "") {
 		return 0, fmt.Errorf("articles: update abstrak id %d butuh tepat SATU kolom terisi (id=%q en=%q)", id, absID, absEN)
 	}
-	// abstract_status ikut di-CLEAR (8A): abstrak terisi → 'no_abstract'
-	// batal otomatis (konsekuensi jujur — tak pernah ada baris abstrak+
-	// bertanda).
+	// abstract_status ikut diatur (8A + S3): abstrak sah (>50) → 'no_abstract'
+	// batal otomatis; teks pendek ≤50 → tetap "kosong" (jujur — slogan bukan
+	// abstrak). Tak pernah ada baris abstrak+bertanda.
 	res, err := s.db.Exec(`
-		UPDATE articles SET abstract_id = ?, abstract_en = ?, abstract_status = NULL
+		UPDATE articles SET abstract_id = ?, abstract_en = ?, abstract_status = ?
 		WHERE id = ? AND abstract_id IS NULL AND abstract_en IS NULL`,
-		nilIfEmpty(absID), nilIfEmpty(absEN), id)
+		nilIfEmpty(absID), nilIfEmpty(absEN),
+		nilIfEmpty(abstractStatusBaru(absID, absEN)), id)
 	if err != nil {
 		return 0, fmt.Errorf("articles: update abstrak id %d: %w", id, err)
 	}
@@ -447,6 +488,10 @@ func (s *Store) MarkNoAbstract(ids []int64) (int64, error) {
 
 // MarkNoAbstractValue = inti MarkNoAbstract dgn nilai eksplisit — guard
 // whitelist nilai DITOLAK SEBELUM menyentuh DB (pola whitelist writer).
+// S3 (spec v2.1): guard "kosong" diperluas — kedua kolom NULL ATAU ≤50
+// karakter (aturan S3; baris slogan pendek ikut tertanda — 4 baris
+// "Cover and Table of Content" di raw kini lolos guard). Guard tetap:
+// abstrak >50 = ber-abstrak DITOLAK · status harus NULL (idempoten).
 func (s *Store) MarkNoAbstractValue(ids []int64, nilai string) (int64, error) {
 	if nilai != "no_abstract" {
 		return 0, fmt.Errorf("articles: abstract_status %q di luar whitelist ('no_abstract')", nilai)
@@ -472,7 +517,8 @@ func (s *Store) MarkNoAbstractValue(ids []int64, nilai string) (int64, error) {
 		res, err := s.db.Exec(`
 			UPDATE articles SET abstract_status = ?
 			WHERE id IN (`+ph+`)
-			  AND abstract_id IS NULL AND abstract_en IS NULL
+			  AND (abstract_id IS NULL OR length(abstract_id) <= 50)
+			  AND (abstract_en IS NULL OR length(abstract_en) <= 50)
 			  AND abstract_status IS NULL`, args...)
 		if err != nil {
 			return total, fmt.Errorf("articles: tandai no_abstract: %w", err)
