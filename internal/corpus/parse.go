@@ -27,14 +27,21 @@ type OAIRecord struct {
 	Dates        []string // dc:date (multi — yyyy / yyyy-mm-dd)
 	// P1-2 (review data C3 — 10 Des 2026): sitasi per artikel — hanya
 	// adapter Crossref yang mengisi; NULL = sumber tak punya (jujur).
-	CitationCount  *int64   // is-referenced-by-count
-	ReferenceCount *int64   // reference-count
-	Identifiers    []string // dc:identifier — URL landing + DOI (multi)
-	Source         string   // dc:source — citation "…, Vol(12), Iss(1), Pg(…)"
-	Languages      []string // dc:language (multi)
-	Rights         []string // dc:rights — lisensi/hak cipta (multi)
-	Publishers     []string // dc:publisher
-	Types          []string // dc:type
+	CitationCount  *int64 // is-referenced-by-count
+	ReferenceCount *int64 // reference-count
+	// S1+S2 (spesifikasi v2.1 — kontrak 14 Des 2026): halaman + meta
+	// penulis — HANYA adapter Crossref (primera) yang mengisi; afiliasi/
+	// ORCID sejajar Creators (crAuthorMeta). Parser OAI/DOAJ tak mengisi
+	// → "" / kosong = sumber tak punya (jujur).
+	Page          string   // raw "page" Crossref → parseCrossrefPage saat derive
+	CreatorAffs   []string // affiliation[] pertama per penulis
+	CreatorOrcids []string // ORCID tanpa prefix https://orcid.org/
+	Identifiers   []string // dc:identifier — URL landing + DOI (multi)
+	Source        string   // dc:source — citation "…, Vol(12), Iss(1), Pg(…)"
+	Languages     []string // dc:language (multi)
+	Rights        []string // dc:rights — lisensi/hak cipta (multi)
+	Publishers    []string // dc:publisher
+	Types         []string // dc:type
 }
 
 type oaiEnvelope struct {

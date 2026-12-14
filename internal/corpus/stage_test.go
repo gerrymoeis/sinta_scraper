@@ -125,9 +125,16 @@ const oaiPage2J1 = `<?xml version="1.0" encoding="UTF-8"?>
   </ListRecords>
 </OAI-PMH>`
 
+// S1+S2 (spec v2.1 — 14 Des 2026): item z diperkaya page + author
+// (affiliasi/ORCID; penulis kosong ke-3 = uji alignment crAuthorMeta) —
+// field lama (license/subject) identik → asersi test lama tak berubah.
 const crossrefJ1 = `{"status":"ok","message":{"total-results":2,"items":[
 	{"DOI":"10.1/y","license":[{"URL":"https://creativecommons.org/licenses/by/4.0/","start":{"date-time":"2020-01-01T00:00:00Z"}}],"subject":["Public Health"]},
-	{"DOI":"10.1/z","license":[{"URL":"https://example.org/lic","start":{"date-time":"2027-01-01T00:00:00Z"}}]}
+	{"DOI":"10.1/z","license":[{"URL":"https://example.org/lic","start":{"date-time":"2027-01-01T00:00:00Z"}}],"page":"101-113",
+	 "author":[
+		{"given":"Budi","family":"Santoso","ORCID":"https://orcid.org/0000-0002-1825-0097","affiliation":[{"name":"Universitas Airlangga"}]},
+		{"given":"","family":"Siti","affiliation":[{"name":"Institut Teknologi Bandung"}]},
+		{"given":"","family":""}]}
 ]}}`
 
 const (

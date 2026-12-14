@@ -536,6 +536,11 @@ func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageRepor
 		if err := store.UpsertArticle(row); err != nil {
 			return err
 		}
+		// S2 (spec v2.1): merge affiliation+ORCID Crossref → article_authors
+		// (fill-only — OJS tak tertimpa; nol isi → nol tulis).
+		if err := mergeCrossrefMetaS2(store, rec, works, row, origin); err != nil {
+			return err
+		}
 		nWritten++
 		if strings.Contains(row.Provenance, `"embargo":"embargo"`) {
 			rep.EmbargoFound++
@@ -919,6 +924,12 @@ func deriveArticle(t *storage.CorpusTarget, rec OAIRecord, works CrossrefWorks,
 		rc = crItem.ReferenceCount
 	}
 
+	// ==== S1 (spesifikasi v2.1 — kontrak 14 Des 2026): halaman ====
+	// crItem (works — route field-penuh) dulu, jatuh ke rec (primera);
+	// parse SATU tempat parseCrossrefPage: rentang → dua kolom, tunggal →
+	// first, non-angka → apa adanya, kosong → "" (NULL jujur di writer).
+	pageFirst, pageLast := parseCrossrefPage(firstNonEmpty(crItem.Page, rec.Page))
+
 	return storage.ArticleRow{
 		JournalID: t.ID, RecordID: rec.Identifier,
 		VolumeNo: vol, IssueNo: no,
@@ -936,7 +947,32 @@ func deriveArticle(t *storage.CorpusTarget, rec OAIRecord, works CrossrefWorks,
 		Subjects:       subjects,
 		CitationCount:  cc,
 		ReferenceCount: rc,
+		// S1: halaman ("" → NULL; hukum tulis = pola year 6C — lihat
+		// storage.UpsertArticle: non-NULL menang, NULL tak menghapus).
+		PageFirst: pageFirst,
+		PageLast:  pageLast,
 	}, true, ""
+}
+
+// mergeCrossrefMetaS2 = tulis affiliation+ORCID Crossref ke article_authors
+// PASCA-upsert (S2 — spec v2.1): meta diambil crossrefAuthorMeta (works
+// dulu, fallback record), lalu storage.UpdateAuthorAffiliations — fill-only
+// (nilai lama/OJS tak pernah tertimpa) + pairing nama/urut = guard
+// storage. ok=false (nol isi aff/orcid) → nol query, nol tulis (jujur).
+func mergeCrossrefMetaS2(store *storage.Store, rec OAIRecord, works CrossrefWorks,
+	row storage.ArticleRow, origin string) error {
+	names, insts, orcids, ok := crossrefAuthorMeta(rec, works, row.DOI, origin)
+	if !ok {
+		return nil
+	}
+	id, err := store.ArticleID(row.JournalID, row.RecordID)
+	if err != nil {
+		return fmt.Errorf("S2 merge j%d rec %q: %w", row.JournalID, row.RecordID, err)
+	}
+	if _, err := store.UpdateAuthorAffiliations(id, names, insts, orcids); err != nil {
+		return fmt.Errorf("S2 merge j%d rec %q: %w", row.JournalID, row.RecordID, err)
+	}
+	return nil
 }
 
 // crossrefWorksURL = 1 GET works per jurnal (rows=1000 — semua artikel utk

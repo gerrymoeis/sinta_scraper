@@ -49,10 +49,19 @@ func (s *Store) UpdateArticlePages(id int64, first, last string) (int64, error) 
 //  3. nol sumber cocok / nol baris → SKIP (return 0, bukan error — jujur:
 //     memang tak ada dasar memasangkan).
 //
+// S2 (spec v2.1 — kontrak 14 Des 2026): param ke-4 orcids — kolom orcid
+// diisi per pos yg sama, COALESCE nol timpa (isi lama menang), HANYA bila
+// len(orcids) == len(metaNames); pemanggil lama OJS (citation_author_
+// institution tanpa orcid) pass nil → orcid TAK DISENTUH (nol perubahan
+// perilaku P2-10/12). "" → NULL via nilIfEmpty (jujur — bukan "" di DB).
+//
 // Return = jumlah baris terisi.
-func (s *Store) UpdateAuthorAffiliations(articleID int64, metaNames, insts []string) (int64, error) {
+func (s *Store) UpdateAuthorAffiliations(articleID int64, metaNames, insts, orcids []string) (int64, error) {
 	if len(metaNames) == 0 || len(metaNames) != len(insts) {
 		return 0, nil // meta tak utuh → skip jujur (tak nebak urutan)
+	}
+	if len(orcids) != len(metaNames) {
+		orcids = nil // orcid tak sejajar → lepas (jujur: aff tetap, orcid nol)
 	}
 	var jid int64
 	var rec string
@@ -111,10 +120,15 @@ func (s *Store) UpdateAuthorAffiliations(articleID int64, metaNames, insts []str
 			continue
 		}
 		for i, b := range list {
+			var orcid any // nil saat path OJS (orcids=nil) → COALESCE nol ubah
+			if orcids != nil {
+				orcid = nilIfEmpty(orcids[i])
+			}
 			res, err := s.db.Exec(`
-				UPDATE article_authors SET affiliation = COALESCE(affiliation, ?)
+				UPDATE article_authors
+				SET affiliation = COALESCE(affiliation, ?), orcid = COALESCE(orcid, ?)
 				WHERE journal_id = ? AND record_id = ? AND source = ? AND pos = ?`,
-				nilIfEmpty(insts[i]), jid, rec, b.source, b.pos)
+				nilIfEmpty(insts[i]), orcid, jid, rec, b.source, b.pos)
 			if err != nil {
 				return total, fmt.Errorf("article_authors: update aff id %d pos %d: %w", articleID, b.pos, err)
 			}
@@ -160,6 +174,27 @@ func (s *Store) AuthorAffiliations(journalID int64, recordID string) ([]string, 
 			return nil, fmt.Errorf("article_authors: scan aff j%d %s: %w", journalID, recordID, err)
 		}
 		out = append(out, aff)
+	}
+	return out, rows.Err()
+}
+
+// AuthorOrcids = orcid penulis per pos (urut pos; NULL → "" — jujur) —
+// pasangan AuthorAffiliations utk verifikasi S2 (spec v2.1).
+func (s *Store) AuthorOrcids(journalID int64, recordID string) ([]string, error) {
+	rows, err := s.db.Query(`
+		SELECT COALESCE(orcid, '') FROM article_authors
+		WHERE journal_id = ? AND record_id = ? ORDER BY pos`, journalID, recordID)
+	if err != nil {
+		return nil, fmt.Errorf("article_authors: baca orcid j%d %s: %w", journalID, recordID, err)
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var o string
+		if err := rows.Scan(&o); err != nil {
+			return nil, fmt.Errorf("article_authors: scan orcid j%d %s: %w", journalID, recordID, err)
+		}
+		out = append(out, o)
 	}
 	return out, rows.Err()
 }

@@ -138,6 +138,12 @@ type ArticleRow struct {
 	Subjects       []SubjectRow
 	CitationCount  *int64 // is-referenced-by-count (Crossref) — NULL = tak tersedia
 	ReferenceCount *int64 // reference-count (Crossref) — NULL = tak tersedia
+	// ==== S1 (spesifikasi v2.1 — kontrak 14 Des 2026) ====
+	// Halaman dari Crossref (parseCrossrefPage): "" = NULL (jujur — sumber
+	// tak mengirim). Hukum tulis di UpsertArticle = pola year 6C: nilai
+	// non-NULL menang (koreksi sah), NULL tak pernah menghapus isi lama.
+	PageFirst string
+	PageLast  string
 }
 
 // UpsertArticle tulis 1 baris artikel (idempotent: rerun timpa penuh dgn
@@ -225,8 +231,9 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 			(journal_id, record_id, volume_no, issue_no, year, title, doi,
 			 article_url, abstract_id, abstract_en, language, keywords_json,
 			 license_status, license_url, oa_status, license_type, source,
-			 is_complete, provenance, retrieved_at, citation_count, reference_count)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 is_complete, provenance, retrieved_at, citation_count, reference_count,
+			 page_first, page_last)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(journal_id, record_id) DO UPDATE SET
 			volume_no = excluded.volume_no,
 			issue_no = excluded.issue_no,
@@ -254,7 +261,12 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 			is_complete = excluded.is_complete,
 			retrieved_at = excluded.retrieved_at,
 			citation_count = excluded.citation_count,
-			reference_count = excluded.reference_count`,
+			reference_count = excluded.reference_count,
+			-- S1 (spec v2.1 — kontrak 14 Des 2026): halaman — pola year 6C
+			-- (nilai non-NULL menang = koreksi Crossref sah; NULL tak
+			-- pernah menghapus halaman lama dari run sebelumnya).
+			page_first = COALESCE(excluded.page_first, articles.page_first),
+			page_last = COALESCE(excluded.page_last, articles.page_last)`,
 		a.JournalID, a.RecordID, intOrZero(a.VolumeNo), intOrZero(a.IssueNo),
 		intOrZero(a.Year), a.Title, nilIfEmpty(a.DOI), a.ArticleURL,
 		nilIfEmpty(a.AbstractID), nilIfEmpty(a.AbstractEN), a.Language,
@@ -262,6 +274,7 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 		a.OAStatus, a.LicenseType,
 		a.Source, complete, a.Provenance, nowUTC(),
 		nilInt64(a.CitationCount), nilInt64(a.ReferenceCount),
+		nilIfEmpty(a.PageFirst), nilIfEmpty(a.PageLast),
 	)
 	if err != nil {
 		return fmt.Errorf("articles: tulis journal %d rec %q: %w", a.JournalID, a.RecordID, err)
@@ -324,6 +337,19 @@ func (s *Store) CountArticles(journalID int64) (total, complete int, err error) 
 		FROM articles WHERE journal_id = ?`, journalID,
 	).Scan(&total, &complete)
 	return
+}
+
+// ArticleID = id baris per (journal, record) — kunci utk merge S2 pasca-
+// upsert (UpdateAuthorAffiliations butuh id; caller baru saja menulis
+// barisnya). Baris tak ada → error (jujur — bukan 0 sunyi).
+func (s *Store) ArticleID(journalID int64, recordID string) (int64, error) {
+	var id int64
+	if err := s.db.QueryRow(
+		`SELECT id FROM articles WHERE journal_id = ? AND record_id = ?`,
+		journalID, recordID).Scan(&id); err != nil {
+		return 0, fmt.Errorf("articles: cari id j%d %s: %w", journalID, recordID, err)
+	}
+	return id, nil
 }
 
 // Articles = baca baris 1 jurnal (gold-test & audit); urut record_id.

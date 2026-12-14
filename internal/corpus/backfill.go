@@ -400,7 +400,9 @@ func simpanMetaLanding(store *storage.Store, doc *html.Node, t storage.AbstractT
 	}
 	nAff := 0
 	if len(insts) > 0 {
-		n, err := store.UpdateAuthorAffiliations(t.ID, names, insts)
+		// orcids=nil: jalur OJS (citation_author_institution) tak punya
+		// orcid → param S2 dilepas (perilaku P2-10/12 identik).
+		n, err := store.UpdateAuthorAffiliations(t.ID, names, insts, nil)
 		if err != nil {
 			return fmt.Errorf("abstract meta: afiliasi id=%d: %w", t.ID, err)
 		}

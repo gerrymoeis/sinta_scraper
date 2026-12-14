@@ -31,9 +31,15 @@ type CrossrefItem struct {
 	// P1-1/2 (review data C3 — 10 Des 2026): penulis "Given Family" +
 	// sitasi per artikel. Counts pointer: nil = field tak dikirim (jujur);
 	// 0 = angka nyata Crossref.
+	// S1+S2 (spesifikasi v2.1 — kontrak 14 Des 2026): halaman raw + meta
+	// penulis SEJAJAR dgn Authors (crAuthorMeta — SATU loop). Field ini
+	// diisi saat parse; "" / kosong = API tak kirim (jujur).
 	Authors        []string
-	CitationCount  *int64 // is-referenced-by-count
-	ReferenceCount *int64 // reference-count
+	AuthorAffs     []string // affiliation[] pertama per penulis
+	AuthorOrcids   []string // ORCID tanpa prefix https://orcid.org/
+	Page           string   // raw "page" → parseCrossrefPage saat derive
+	CitationCount  *int64   // is-referenced-by-count
+	ReferenceCount *int64   // reference-count
 }
 
 // CrossrefWorks = hasil parse 1 response works (index per DOI).
@@ -61,6 +67,7 @@ func ParseCrossrefWorks(body []byte, now time.Time) (CrossrefWorks, error) {
 					StartDate string `json:"start-date"`
 				} `json:"free-to-read"`
 				Subject []string `json:"subject"`
+				Page    string   `json:"page"` // S1: halaman (spec v2.1 — raw, parse di derive)
 				// P1-1/2 (10 Des 2026): penulis + sitasi per artikel.
 				Author              []crAuthor `json:"author"`
 				ReferenceCount      *int       `json:"reference-count"`
@@ -77,8 +84,12 @@ func ParseCrossrefWorks(body []byte, now time.Time) (CrossrefWorks, error) {
 		if doi == "" {
 			continue
 		}
+		names, affs, orcids := crAuthorMeta(it.Author)
 		ci := CrossrefItem{DOI: doi, Subject: it.Subject, Abstract: stripJATS(it.Abstract),
-			Authors:        crAuthorNames(it.Author),
+			Authors:        names,
+			AuthorAffs:     affs,
+			AuthorOrcids:   orcids,
+			Page:           it.Page,
 			CitationCount:  intPtr64(it.IsReferencedByCount),
 			ReferenceCount: intPtr64(it.ReferenceCount),
 		}
@@ -109,6 +120,31 @@ func ParseCrossrefWorks(body []byte, now time.Time) (CrossrefWorks, error) {
 		out.Items[doi] = ci
 	}
 	return out, nil
+}
+
+// parseCrossrefPage = field page Crossref → (page_first, page_last) — S1
+// (spec v2.1, kontrak 14 Des 2026; baseline review 0/15 tak pernah
+// ter-parse). Aturan tunggal:
+//   - rentang "101-113" (kedua bagian SEMUA digit; spasi antar bagian
+//     boleh — "309 - 333" ikut) → dua kolom;
+//   - tunggal "130" → page_first saja, page_last "";
+//   - non-angka ("e12345", "A1-A5", "1-2-3", "309-") → teks APA ADANYA di
+//     page_first, page_last "" (jujur — bukan nol/tebakan);
+//   - "" → keduanya "" (writer ubah jadi NULL — jujur, belum ter-GET).
+//
+// Parse di SINI (satu tempat) — struct hanya membawa raw dari API.
+func parseCrossrefPage(raw string) (first, last string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	if parts := strings.Split(raw, "-"); len(parts) == 2 {
+		a, b := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		if allDigits(a) && allDigits(b) {
+			return a, b
+		}
+	}
+	return raw, ""
 }
 
 // licenseFromCrossref = aturan §5.5 sumber Crossref (ber-DOI). Return

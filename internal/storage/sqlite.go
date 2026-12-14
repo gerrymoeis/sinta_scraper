@@ -386,14 +386,15 @@ func Open(path string) (*Store, error) {
 }
 
 // addIncColumns menambah kolom incremental 1A (halaman/afiliasi) + 8A
-// (abstract_status) bila belum ada (migrasi ALTER idempoten — pola
-// addP1MetaColumns; approve user 12 Des 2026). Nullable TANPA DEFAULT →
-// baris lama = NULL jujur.
+// (abstract_status) + S2 (orcid — spec v2.1) bila belum ada (migrasi ALTER
+// idempoten — pola addP1MetaColumns; approve user 12 Des 2026 + kontrak
+// 14 Des 2026). Nullable TANPA DEFAULT → baris lama = NULL jujur.
 func addIncColumns(db *sql.DB) error {
 	for _, m := range []struct{ tabel, deklarasi string }{
 		{"articles", "page_first TEXT"},
 		{"articles", "page_last TEXT"},
 		{"article_authors", "affiliation TEXT"},
+		{"article_authors", "orcid TEXT"},
 		{"articles", "abstract_status TEXT"},
 	} {
 		kolom := strings.Fields(m.deklarasi)[0]

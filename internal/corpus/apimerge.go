@@ -82,6 +82,7 @@ type crPrimeraEnv struct {
 			} `json:"issued"`
 			Volume         string   `json:"volume"`
 			Issue          string   `json:"issue"`
+			Page           string   `json:"page"` // S1: halaman (spec v2.1 — raw, parse di derive)
 			URL            string   `json:"URL"`
 			ContainerTitle []string `json:"container-title"`
 			Subject        []string `json:"subject"`
@@ -97,22 +98,56 @@ type crPrimeraEnv struct {
 	} `json:"message"`
 }
 
-// crAuthor = 1 penulis dlm author[] Crossref (P1-1 — review data C3 G1).
+// crAffiliation = 1 entri affiliation[] Crossref (S2 — spec v2.1, kontrak
+// 14 Des 2026). Nama tipe eksplisit (bukan struct anonim) supaya literal
+// test & pembacaan JSON sama persis: affiliation[].name.
+type crAffiliation struct {
+	Name string `json:"name"`
+}
+
+// crAuthor = 1 penulis dlm author[] Crossref (P1-1 — review data C3 G1;
+// S2 menambah affiliation + ORCID). CATATAN jujur: DUA parser (works di
+// crossref.go & primera di file ini) memakai SATU struct ini — tak ada
+// duplikat literal (baris "Lokasi" spesifikasi keliru; koreksi tercatat
+// di laporan tahap).
 type crAuthor struct {
 	Given  string `json:"given"`
 	Family string `json:"family"`
+	// S2: afiliasi + ORCID per penulis — key JSON persis deposit Crossref
+	// (affiliation[].name · ORCID). Bisa kosong/absen → "" (jujur).
+	Affiliation []crAffiliation `json:"affiliation"`
+	ORCID       string          `json:"ORCID"`
 }
 
-// crAuthorNames = author[] → "Given Family" (kosong = skip — jujur).
-func crAuthorNames(auth []crAuthor) []string {
-	out := make([]string, 0, len(auth))
+// crAuthorMeta = author[] → (names, affs, orcids) SEJAJAR — SATU loop utk
+// ketiganya (S2): penulis tanpa nama dilewati di KETIGA array (alaran
+// alignment — pos i di satu array = penulis yg sama di array lain);
+// afiliasi = entri pertama yg punya nama (Crossref boleh multi — ambil
+// satu, bukan gabungan karangan); ORCID strip prefix https://orcid.org/
+// (nilai tanpa prefix dipertahankan). Menggantikan crAuthorNames (kedua
+// pemanggil pindah ke sini — nama output identik, P1 lama utuh).
+func crAuthorMeta(auth []crAuthor) (names, affs, orcids []string) {
+	names = make([]string, 0, len(auth))
+	affs = make([]string, 0, len(auth))
+	orcids = make([]string, 0, len(auth))
 	for _, a := range auth {
 		n := strings.TrimSpace(strings.TrimSpace(a.Given) + " " + strings.TrimSpace(a.Family))
-		if n != "" {
-			out = append(out, n)
+		if n == "" {
+			continue
 		}
+		aff := ""
+		for _, x := range a.Affiliation {
+			if v := strings.TrimSpace(x.Name); v != "" {
+				aff = v
+				break
+			}
+		}
+		names = append(names, n)
+		affs = append(affs, aff)
+		orcids = append(orcids,
+			strings.TrimPrefix(strings.TrimSpace(a.ORCID), "https://orcid.org/"))
 	}
-	return out
+	return names, affs, orcids
 }
 
 // intPtr64 = *int (JSON optional) → *int64 (kolom DB): nil → nil (jujur
@@ -152,18 +187,24 @@ func ParseCrossrefPrimera(body []byte) ([]OAIRecord, error) {
 		if doi != "" {
 			ids = append(ids, "doi:"+doi)
 		}
+		// P1-1/2: penulis "Given Family" + sitasi (NULL bila tak ada —
+		// pointer dari JSON optional; 0 = angka nyata Crossref).
+		// S1+S2 (spec v2.1): halaman + meta penulis ikut terbawa — afiliasi/
+		// ORCID sejajar Creators (SATU loop crAuthorMeta).
+		names, affs, orcids := crAuthorMeta(it.Author)
 		rec := OAIRecord{
 			// record_id deterministik per jurnal; OAI mati → identifier
 			// asli memang tak tersedia (provenance "api" di deriveArticle).
-			Identifier:  "crossref:" + firstNonEmpty(doi, landing),
-			Title:       title,
-			Subjects:    it.Subject,
-			Identifiers: ids,
-			Source:      crCitation(it.ContainerTitle, it.Volume, it.Issue),
-			Publishers:  pubSlice(it.Publisher),
-			// P1-1/2: penulis "Given Family" + sitasi (NULL bila tak ada —
-			// pointer dari JSON optional; 0 = angka nyata Crossref).
-			Creators:       crAuthorNames(it.Author),
+			Identifier:     "crossref:" + firstNonEmpty(doi, landing),
+			Title:          title,
+			Subjects:       it.Subject,
+			Identifiers:    ids,
+			Source:         crCitation(it.ContainerTitle, it.Volume, it.Issue),
+			Publishers:     pubSlice(it.Publisher),
+			Creators:       names,
+			Page:           it.Page,
+			CreatorAffs:    affs,
+			CreatorOrcids:  orcids,
 			CitationCount:  intPtr64(it.IsReferencedByCount),
 			ReferenceCount: intPtr64(it.ReferenceCount),
 		}
@@ -182,6 +223,50 @@ func ParseCrossrefPrimera(body []byte) ([]OAIRecord, error) {
 		out = append(out, rec)
 	}
 	return out, nil
+}
+
+// crossrefAuthorMeta = meta penulis Crossref utk merge S2 (spec v2.1):
+// prioritas works (index DOI — route ISSN & fallback API-merge sama-sama
+// terparse dari body dgn field penuh); miss + origin=crossref → meta
+// record (primera; kasus URL-only tanpa DOI yg dilewati peta works);
+// selain itu → nol meta. ok=false = nol isi aff/orcid → caller nol tulis
+// (jujur — bukan 0 palsu). Array tak sejajar dgn names Dibuang (jaminan
+// crAuthorMeta; literal lama ≠ pasangan aman ditebak).
+func crossrefAuthorMeta(rec OAIRecord, works CrossrefWorks, doi, origin string) (names, insts, orcids []string, ok bool) {
+	if ci, hit := works.Items[strings.ToLower(strings.TrimSpace(doi))]; hit {
+		names, insts, orcids = ci.Authors, ci.AuthorAffs, ci.AuthorOrcids
+	} else if origin == storage.ArticleSourceCrossref {
+		names, insts, orcids = rec.Creators, rec.CreatorAffs, rec.CreatorOrcids
+	} else {
+		return nil, nil, nil, false
+	}
+	if len(names) == 0 {
+		return nil, nil, nil, false
+	}
+	if len(insts) != len(names) {
+		insts = nil
+	}
+	if len(orcids) != len(names) {
+		orcids = nil
+	}
+	for _, v := range insts {
+		if v != "" {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		for _, v := range orcids {
+			if v != "" {
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok {
+		return nil, nil, nil, false
+	}
+	return names, insts, orcids, true
 }
 
 // crCitation = rekonstruksi citation OJS dari container-title + vol/iss
