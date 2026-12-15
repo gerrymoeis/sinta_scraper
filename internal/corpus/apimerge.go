@@ -33,6 +33,7 @@ import (
 	"strings"
 	"time"
 
+	"sinta-scraper/internal/rawstage"
 	"sinta-scraper/internal/storage"
 )
 
@@ -490,7 +491,8 @@ func fetchAPIFallback(cfg StageConfig, rep *StageReport, t *storage.CorpusTarget
 	// 1) Crossref primer — sukses bila ≥1 record layak derive.
 	var crParts []string
 	for i, issn := range issns {
-		body, st, _, err := getRetry(cfg, crossrefPrimeraURL(issn, cfg.CrossrefMailto), "")
+		u := crossrefPrimeraURL(issn, cfg.CrossrefMailto)
+		body, st, _, err := getRetry(cfg, u, "")
 		rep.CrossrefGET++
 		switch {
 		case err != nil:
@@ -498,6 +500,10 @@ func fetchAPIFallback(cfg StageConfig, rep *StageReport, t *storage.CorpusTarget
 		case st != 200:
 			crParts = append(crParts, fmt.Sprintf("st=%d/%v", st, nil))
 		default:
+			// S5 (spec v2.1 §S5): body mentah Crossref-primera → raw_crossref
+			// per item SEBELUM parse. Route DOAJ TANPA staging (keputusan user
+			// A 15 Des 2026: hanya 3 tabel spek — batas cakupan jujur).
+			rawstage.SimpanCrossref(cfg.Store, cfg.JournalID, u, body, cfg.Logf)
 			recs, perr := ParseCrossrefPrimera(body)
 			switch {
 			case perr != nil:

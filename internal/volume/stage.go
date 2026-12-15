@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"sinta-scraper/internal/rawstage"
 	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
 )
@@ -59,6 +60,12 @@ type StageConfig struct {
 	CrossrefMailto  string
 	Logf            func(format string, args ...any)
 	Workers         int // Tahap 2 (5 Des 2026): pool worker PER JURNAL (≤0 → 1 = serial; flag -workers)
+
+	// ==== S5 (spec v2.1 §S5): staging raw_* ====
+	// Diisi processJournal per jurnal (cfg by-value → lokal antar-worker);
+	// Store=nil = staging mati (test lama tanpa S5 tetap jalan).
+	Store     *storage.Store
+	JournalID int64
 }
 
 // StageReport = ringkasan jujur (log + verifikasi exit code).
@@ -276,6 +283,11 @@ func RunVolumeStage(store *storage.Store, cfg StageConfig) (*StageReport, error)
 func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 	t *storage.VolumeTarget, maxTOC, maxPages int, logf func(string, ...any)) error {
 
+	// S5: konteks staging raw_* utk SEMUA fetch di bawah ini (cfg by-value →
+	// lokal per jurnal — nol race antar worker).
+	cfg.Store = store
+	cfg.JournalID = t.ID
+
 	if t.Canonical == "" {
 		rep.NoCanonical++
 		logf("[volume] j%d %q: TANPA KANONIK (jujur — 0 GET)", t.ID, t.Name)
@@ -440,6 +452,13 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 			}
 			continue
 		}
+		// S5 (spec v2.1 §S5): body mentah TOC issue → raw_toc SEBELUM parse
+		// (append-only; ParseTOC 0 artikel pun raw tersimpan — jaring pengaman
+		// D97: re-parse dari raw tanpa re-scrape).
+		if _, err := store.SaveRawTOC(t.ID, u, body, time.Now()); err != nil && logf != nil {
+			logf("[volume] j%d raw_toc %s: simpan GAGAL: %v (TOC tetap diparse — raw staging jujur)",
+				t.ID, u, err)
+		}
 		// Key ADA dlm map = "sudah GET & dicek" (H18 anti-resume-loop); nilai 0
 		// = issue valid 0 artikel / template beda — D2 exclude, complete tetap.
 		toc[u] = ParseTOC(string(body)).ArticleCount
@@ -598,6 +617,10 @@ func getCrossref(cfg StageConfig, issns []string, rep *StageReport) (CrossrefDat
 		rep.CrossrefGET++
 		st, err = got, e
 		if err == nil && st == 200 {
+			// S5 (spec v2.1 §S5): body mentah route select → raw_crossref per
+			// item SEBELUM parse (route select TANPA DOI/URL → kunci reqURL#idx;
+			// fakta probe 15 Des 2026). Parse gagal pun raw tetap tersimpan.
+			rawstage.SimpanCrossref(cfg.Store, cfg.JournalID, u, body, cfg.Logf)
 			return ParseCrossref(string(body)), st, nil
 		}
 		if i+1 < len(issns) && cfg.Logf != nil {

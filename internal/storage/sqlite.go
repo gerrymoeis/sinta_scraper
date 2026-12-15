@@ -284,6 +284,39 @@ CREATE TABLE IF NOT EXISTS run_state (
 	finished_at TEXT NOT NULL DEFAULT '',      -- "" selama running
 	detail      TEXT NOT NULL DEFAULT ''       -- pesan verifikasi/kegagalan
 );
+
+-- ==== S5 (spec v2.1 §S5): staging body mentah — jaring pengaman D97 ====
+-- Simpan SEBELUM diparse per record → gagal parse / ada bug parser → re-parse
+-- dari raw TANPA re-scrape. PK KOMPOSIT (journal_id, record_id, fetched_at) =
+-- APPEND-ONLY (keputusan user A, 15 Des 2026): rerun MENAMBAH riwayat, tak
+-- pernah timpa — dua route Crossref (works field-penuh vs volume select
+-- tipis) utk jurnal+DOI sama tak saling menghapus. body = gzip+base64 (opsi
+-- spek "teks atau gzip+base64") → skala run penuh tetap wajar di disk.
+-- Sengaja TANPA FK ke journals: staging = jaring pengaman — baris mentah
+-- boleh tersimpan walau tulis jurnal gagal (tak ikut rapuh).
+CREATE TABLE IF NOT EXISTS raw_oai (
+	journal_id INTEGER NOT NULL,
+	record_id  TEXT    NOT NULL,               -- identifier OAI (header)
+	fetched_at TEXT    NOT NULL,               -- RFC3339Nano UTC (urut = kronologis)
+	body       TEXT    NOT NULL,               -- gzip + base64 (byte mentah utk re-parse)
+	PRIMARY KEY (journal_id, record_id, fetched_at)
+);
+
+CREATE TABLE IF NOT EXISTS raw_crossref (
+	journal_id INTEGER NOT NULL,
+	record_id  TEXT    NOT NULL,               -- doi → url → reqURL#idx (fakta probe select 15 Des)
+	fetched_at TEXT    NOT NULL,               -- RFC3339Nano UTC
+	body       TEXT    NOT NULL,               -- gzip + base64 (json.RawMessage per item)
+	PRIMARY KEY (journal_id, record_id, fetched_at)
+);
+
+CREATE TABLE IF NOT EXISTS raw_toc (
+	journal_id INTEGER NOT NULL,
+	record_id  TEXT    NOT NULL,               -- URL issue TOC
+	fetched_at TEXT    NOT NULL,               -- RFC3339Nano UTC
+	body       TEXT    NOT NULL,               -- gzip + base64 (halaman mentah)
+	PRIMARY KEY (journal_id, record_id, fetched_at)
+);
 `
 
 type Store struct {

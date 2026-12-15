@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"sinta-scraper/internal/rawstage"
 	"sinta-scraper/internal/stopflag"
 	"sinta-scraper/internal/storage"
 )
@@ -69,6 +70,13 @@ type StageConfig struct {
 	CrossrefMailto string
 	Logf           func(format string, args ...any)
 	Now            time.Time // inject utk lisensi embargo (0 = time.Now — test deterministik)
+
+	// ==== S5 (spec v2.1 §S5): staging raw_* ====
+	// Diisi processCorpusJournal per jurnal (cfg by-value → lokal antar-worker,
+	// nol race); Store=nil = staging mati (test lama tanpa S5 tetap jalan —
+	// tapi tanpa baris raw, re-parse mustahil → jujur di laporan).
+	Store     *storage.Store
+	JournalID int64
 }
 
 // StageReport = ringkasan jujur (log + verifikasi exit code).
@@ -324,6 +332,11 @@ func filterCorpusTargets(targets []storage.CorpusTarget, ids []int64) ([]storage
 func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 	t *storage.CorpusTarget, volN int, now time.Time, logf func(string, ...any)) error {
 
+	// S5: konteks staging raw_* utk SEMUA fetch di bawah ini (cfg by-value →
+	// lokal per jurnal; cfgS := cfg di jalur solver ikut membawa konteks).
+	cfg.Store = store
+	cfg.JournalID = t.ID
+
 	// ── Basis OAI (prioritas E5 — TEMUAN G1 fix, doc 34 §4): link RESMI
 	// garuda_oai_url (252 terisi — 113/252 beda dari canonical+/oai) dulu;
 	// fallback pola lama canonical+"/oai" (C3). Keduanya kosong G17b: bila
@@ -512,14 +525,20 @@ func processCorpusJournal(store *storage.Store, cfg StageConfig, rep *StageRepor
 		if issn == "" {
 			rep.NoISSN++
 		} else {
-			body, st, _, err := getRetry(cfg, crossrefWorksURL(issn, cfg.CrossrefMailto), "")
+			u := crossrefWorksURL(issn, cfg.CrossrefMailto)
+			body, st, _, err := getRetry(cfg, u, "")
 			rep.CrossrefGET++
 			if err != nil || st != 200 {
 				logf("[corpus] j%d %q: crossref status=%d err=%v (artikel tetap — lisensi dari OAI)", t.ID, t.Name, st, err)
-			} else if w, perr := ParseCrossrefWorks(body, now); perr != nil {
-				logf("[corpus] j%d %q: crossref parse: %v", t.ID, t.Name, perr)
 			} else {
-				works = w
+				// S5 (spec v2.1 §S5): body mentah route works → raw_crossref
+				// per item SEBELUM parse — parse gagal pun raw tetap tersimpan.
+				rawstage.SimpanCrossref(cfg.Store, cfg.JournalID, u, body, logf)
+				if w, perr := ParseCrossrefWorks(body, now); perr != nil {
+					logf("[corpus] j%d %q: crossref parse: %v", t.ID, t.Name, perr)
+				} else {
+					works = w
+				}
 			}
 		}
 	}
@@ -694,6 +713,24 @@ func fetchWindow(cfg StageConfig, rep *StageReport, oaiBase, from, until string)
 				return nil, oaiStats{}, oaiBase, errOAINoRecords
 			}
 			return nil, oaiStats{}, oaiBase, perr
+		}
+		// ==== S5 (spec v2.1 §S5): body mentah PER RECORD → raw_oai ====
+		// Simpan SEBELUM dedup/derive (append-only, PK komposit): parse halaman
+		// sukses = record_id jujur tersedia per span; bug parser field →
+		// re-parse dari raw TANPA re-scrape (D97). Selisih jumlah dicatat
+		// (span/id dilewati = kehilangan terlihat, bukan sunyi).
+		if cfg.Store != nil && cfg.JournalID > 0 {
+			ents := oaiRawEntries([]byte(clean))
+			if len(ents) != len(p.Records) && cfg.Logf != nil {
+				cfg.Logf("[corpus] j%d raw_oai: %d entri dari %d record (span/id dilewati — jujur)",
+					cfg.JournalID, len(ents), len(p.Records))
+			}
+			if len(ents) > 0 {
+				if _, err := cfg.Store.SaveRawOAI(cfg.JournalID, ents, time.Now()); err != nil && cfg.Logf != nil {
+					cfg.Logf("[corpus] j%d raw_oai: simpan %d entri GAGAL: %v (OAI tetap diproses — raw staging jujur)",
+						cfg.JournalID, len(ents), err)
+				}
+			}
 		}
 		for _, r := range p.Records {
 			if r.Identifier != "" {

@@ -37,6 +37,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode"
 
 	"sinta-scraper/internal/stopflag"
@@ -321,6 +322,13 @@ func harvestTOCJournal(store *storage.Store, cfg StageConfig,
 			continue
 		}
 		local.OK++
+		// S5 (spec v2.1 §S5): body mentah TOC issue → raw_toc SEBELUM parse
+		// (append-only; halaman 200 yang gagal parse pun tersimpan — itu inti
+		// jaring pengaman D97: re-parse dari raw tanpa re-scrape).
+		if _, err := store.SaveRawTOC(tj.JournalID, is.IssueURL, body, time.Now()); err != nil && logf != nil {
+			logf("[toc] j%d raw_toc %s: simpan GAGAL: %v (TOC tetap diparse — raw staging jujur)",
+				tj.JournalID, is.IssueURL, err)
+		}
 		for _, a := range ParseIssueArticles(string(body), is.IssueURL) {
 			all = append(all, parsed{a: a, vol: is.Vol, no: is.No})
 			key := titleVolKey(a.Title, is.Vol, is.No)
