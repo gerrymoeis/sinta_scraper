@@ -15,17 +15,25 @@ import (
 // oaiRawEntries = body ListRecords (sudah sanitize) → entri per record. Span
 // tanpa identifier / gagal parse = dilewati (record_id wajib — jujur; caller
 // mencatat selisih jumlah agar kehilangan terlihat, bukan sunyi).
+//
+// Dedup in-batch keep-PIRTAMA (fix 15 Des 2026 — fakta run v2.1: j5/j678/
+// j680/j686 identifier KEMBAR dalam 1 halaman → PK (journal_id, record_id,
+// fetched_at) bentrok karena ts per-batch sama → SELURUH batch rollback =
+// 0 baris raw). Konsisten dgn rawstage.CrossrefItems; isi kembar dari
+// server dup = identik → keep pertama tanpa kehilangan konten.
 func oaiRawEntries(clean []byte) []storage.RawEntry {
 	spans := splitRecordSpans(clean)
 	if len(spans) == 0 {
 		return nil
 	}
 	ents := make([]storage.RawEntry, 0, len(spans))
+	seen := make(map[string]bool, len(spans))
 	for _, sp := range spans {
 		id := recordIDFromSpan(sp)
-		if id == "" {
+		if id == "" || seen[id] {
 			continue
 		}
+		seen[id] = true
 		ents = append(ents, storage.RawEntry{RecordID: id, Body: sp})
 	}
 	return ents

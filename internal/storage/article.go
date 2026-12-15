@@ -242,8 +242,14 @@ func (s *Store) UpsertArticle(a ArticleRow) error {
 			title = excluded.title,
 			doi = excluded.doi,
 			article_url = excluded.article_url,
-			abstract_id = excluded.abstract_id,
-			abstract_en = excluded.abstract_en,
+			-- guard nol-timpa abstrak (fakta run v2.1 15 Des: 294 abstrak
+			-- frozen HILANG saat refresh — fetch tanpa abstract menulis "").
+			-- "" = excluded kosong → pertahankan lama; non-kosong = koreksi
+			-- sah menang (fill-only, pola oa_status 2A / year 6C / S1).
+			abstract_id = CASE WHEN COALESCE(excluded.abstract_id, '') = ''
+				THEN articles.abstract_id ELSE excluded.abstract_id END,
+			abstract_en = CASE WHEN COALESCE(excluded.abstract_en, '') = ''
+				THEN articles.abstract_en ELSE excluded.abstract_en END,
 			language = excluded.language,
 			keywords_json = excluded.keywords_json,
 			license_status = excluded.license_status,
@@ -365,11 +371,14 @@ func (s *Store) ArticleID(journalID int64, recordID string) (int64, error) {
 }
 
 // Articles = baca baris 1 jurnal (gold-test & audit); urut record_id.
+// keywords_json COALESCE '[]': baris frozen turunan bisa NULL (fakta 15 Des
+// — 88 baris source=toc ditulis proses freeze dgn NULL; raw=0) → representasi
+// jujur NULL = "[]" (tak ada keyword) — tanpa ini pass2 TF-IDF gagal Scan.
 func (s *Store) Articles(journalID int64) ([]ArticleRow, error) {
 	rows, err := s.db.Query(`
 		SELECT journal_id, record_id, volume_no, issue_no, year, title,
 		       COALESCE(doi, ''), article_url, COALESCE(abstract_id, ''),
-		       COALESCE(abstract_en, ''), language, keywords_json,
+		       COALESCE(abstract_en, ''), language, COALESCE(keywords_json, '[]'),
 		       license_status, COALESCE(license_url, ''),
 		       oa_status, license_type, source,
 		       is_complete, provenance
