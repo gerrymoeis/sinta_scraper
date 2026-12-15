@@ -3,6 +3,7 @@ package ojs
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,6 +84,7 @@ type StageReport struct {
 	PolicyPartial int // terminal POLICY_PARTIAL persisten (Opsi 2 — fees mungkin terlewat)
 	Repaired      int // A3: kandidat repair lazy ISSN (OpenAlex/DOAJ) ditambah & di-GET
 	FixtureCand   int // A3b: kandidat home dari fixture view ditambah (offline)
+	OAIGET        int // S6: GET probe {canonical}/oai?verb=Identify (verifikasi evidence-based; copy garuda = 0 GET)
 
 	Verified  bool
 	VerifyMsg string
@@ -108,6 +110,7 @@ func (r *StageReport) merge(o *StageReport) {
 	r.PolicyErr += o.PolicyErr
 	r.PolicyPartial += o.PolicyPartial
 	r.Repaired += o.Repaired
+	r.OAIGET += o.OAIGET
 }
 
 // RunOJSStage = orkestrator stage ojs (F3.3). Error hanya utk kegagalan fatal
@@ -348,6 +351,12 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 				"murni network persisten ≥2 run (Unreachable final jujur — run depan tetap mencoba ulang)"); err != nil {
 				return fmt.Errorf("ojs: flag j%d: %w", t.ID, err)
 			}
+			// S6: gagal jaringan PERSISTEN (pernah di-GET sebelumnya & gagal
+			// lagi) → 'dead' — cermin fakta; run depan tetap mencoba (pemulihan
+			// bila bangkit → status ikut ditulis ulang ke 'done').
+			if err := store.SetOjsStatus(t.ID, "dead"); err != nil {
+				return fmt.Errorf("ojs: status j%d: %w", t.ID, err)
+			}
 			logf("[ojs] j%d %q: canonical GAGAL — UNREACHABLE PERSISTEN (%d kandidat status-0 ≥2 run berturut; flags=%v) — kategori final jujur utk Verified, TANPA terminal (run depan mencoba lagi)",
 				t.ID, t.Name, len(cands), out.Flags)
 			return nil
@@ -384,6 +393,15 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 				rep.Err++ // transien (belum cukup bukti persistensi) → rerun wajib
 			} else {
 				rep.NoCanonical++ // minimal 1 respons final (403/404/5xx)
+				// S6: 404-410 PERMANEN (SEMUA kandidat final hanya 404/410) →
+				// 'dead' — URL situs hilang. 403 WAF/5xx campuran = situs masih
+				// ada → tetap pending (bisa pulih; D4: cermin hasil stage).
+				if semua404_410(gcands) {
+					if err := store.SetOjsStatus(t.ID, "dead"); err != nil {
+						return fmt.Errorf("ojs: status j%d: %w", t.ID, err)
+					}
+					logf("[ojs] j%d %q: SEMUA kandidat 404/410 permanen → ojs_status=dead", t.ID, t.Name)
+				}
 			}
 			flags := out.Flags
 			// remove SOURCE_RESOLVED (Q2 fix — bukti j681: jurnal terminal LAMA
@@ -420,6 +438,34 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 	if base == "" {
 		base = wURL
 	}
+
+	// ---- S6 (keputusan user 15 Des 2026): oai_url ------------------------
+	// (1) copy garuda_oai_url bila terisi (3 jurnal — salinan persis, TANPA
+	// GET); (2) GET verifikasi {canonical}/oai?verb=Identify (delay T5 via
+	// client — getRetry, retry 1× transien) → 200 + XML OAI-PMH → isi
+	// {canonical}/oai; gagal → biarkan kosong (jujur). nol GET di luar run.
+	// Fill-if-empty (SetSourceOAI): 169 salinan garuda tak tertimpa rerun.
+	if t.OAIURL == "" {
+		if t.GarudaOAI != "" {
+			if err := store.SetSourceOAI(t.ID, t.GarudaOAI); err != nil {
+				return fmt.Errorf("ojs: oai copy j%d: %w", t.ID, err)
+			}
+			logf("[ojs] j%d %q: oai_url = salinan garuda_oai_url %q (tanpa GET)", t.ID, t.Name, t.GarudaOAI)
+		} else {
+			oaiBase := strings.TrimRight(base, "/") + "/oai"
+			obody, ost, _, _ := getRetry(cfg, oaiBase+"?verb=Identify", base)
+			rep.OAIGET++
+			if ost == 200 && strings.Contains(string(obody), "<OAI-PMH") {
+				if err := store.SetSourceOAI(t.ID, oaiBase); err != nil {
+					return fmt.Errorf("ojs: oai j%d: %w", t.ID, err)
+				}
+				logf("[ojs] j%d %q: oai_url terverifikasi %q (200 + OAI-PMH)", t.ID, t.Name, oaiBase)
+			} else {
+				logf("[ojs] j%d %q: probe %q status=%d — biarkan oai_url kosong (jujur)", t.ID, t.Name, oaiBase, ost)
+			}
+		}
+	}
+
 	links := FindPolicyLinks(base, wBody, maxPolicy)
 
 	// GET tiap link policy (Referer = canonical — navigasi natural). ExtractFees
@@ -556,6 +602,11 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 			if err := store.SetPhase2(t.ID, "", flags, nil, lastErr); err != nil {
 				return fmt.Errorf("ojs: flag j%d: %w", t.ID, err)
 			}
+			// S6: terminal POLICY_PARTIAL (canonical ketemu + policy final) →
+			// 'done' + ojs_scraped_at — cermin hasil stage nyata (D4).
+			if err := store.SetOjsStatus(t.ID, "done"); err != nil {
+				return fmt.Errorf("ojs: status j%d: %w", t.ID, err)
+			}
 			rep.Resolved++
 			rep.PolicyPartial++
 			logf("[ojs] j%d %q: canonical=%q policy=%d fees=%v POLICY_PARTIAL (%d link persisten network) terminal",
@@ -593,6 +644,10 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 	if err := store.SetPhase2(t.ID, "", flags, nil, ""); err != nil {
 		return fmt.Errorf("ojs: flag j%d: %w", t.ID, err)
 	}
+	// S6: terminal sukses → 'done' + ojs_scraped_at (cermin hasil stage nyata).
+	if err := store.SetOjsStatus(t.ID, "done"); err != nil {
+		return fmt.Errorf("ojs: status j%d: %w", t.ID, err)
+	}
 	rep.Resolved++
 	logf("[ojs] j%d %q: canonical=%q platform=%s policy=%d fees=%v terminal",
 		t.ID, t.Name, wURL, det.Platform, len(links), fees != nil)
@@ -619,6 +674,21 @@ func simpanFees(store *storage.Store, journalID int64, fees *FeeEntry, rep *Stag
 	}
 	rep.FeesFound++
 	return nil
+}
+
+// semua404_410 (S6 — keputusan user 15 Des 2026): SETIAP kandidat ber-status
+// final 404/410 dan minimal 1 ada = bukti permanen URL hilang ('dead').
+// Status 0 (network) menolak — tak membuktikan apa pun; respons final LAIN
+// (403 WAF/5xx) = situs masih ada → bukan dead (tetap pending, bisa pulih).
+func semua404_410(cs []Candidate) bool {
+	n := 0
+	for _, c := range cs {
+		if c.Status != 404 && c.Status != 410 {
+			return false
+		}
+		n++
+	}
+	return n > 0
 }
 
 // stageVerify = verifikasi jujur utk exit code (pola stageVerify garuda).

@@ -11,9 +11,12 @@ package volume
 // #1 utk cap 1000 rows) → Compute#1 (TOC kosong → anchor+window) → TOC GET
 // utk issue dlm window (match BY issue_url — D1) → Compute#2 final → tulis.
 //
-// Non-OJS (platform≠ojs): tanpa archive/TOC — Crossref derive saja dgn label
-// source='crossref' (approve user). IsComplete driver override: result &&
-// archive pagination tanpa kegagalan transien (parsial = retry resume H18).
+// Non-OJS (platform custom/wordpress/static): tanpa archive/TOC — Crossref
+// derive saja dgn label source='crossref' (approve user). S6 (keputusan user
+// 15 Des 2026): platform "unknown" DGN canonical ikut jalur OJS (home→archive
+// dulu; gagal → crossref-only jujur) + resume: complete TANPA issue_url =
+// layak proses ulang. IsComplete driver override: result && archive pagination
+// tanpa kegagalan transien (parsial = retry resume H18).
 
 import (
 	"encoding/json"
@@ -61,7 +64,7 @@ type StageConfig struct {
 // StageReport = ringkasan jujur (log + verifikasi exit code).
 type StageReport struct {
 	Target      int
-	Skip        int // resume is_complete=1
+	Skip        int // resume is_complete=1 + window punya ≥1 issue_url (S6)
 	NoCanonical int // canonical kosong — 0 GET, tanpa baris (rerun bila resolve menyusul)
 	NoISSN      int // non-OJS tanpa Crossref tersedia (ISSN kosong / terdaftar-tapi-404 permanen) — jujur
 	Processed   int // baris ditulis is_complete=1
@@ -164,7 +167,13 @@ func RunVolumeStage(store *storage.Store, cfg StageConfig) (*StageReport, error)
 	// memakai worker (unit complete = 0 GET, tetap tercatat di Skip).
 	pending := make([]int, 0, len(targets))
 	for i := range targets {
-		if !cfg.Refresh && targets[i].Complete {
+		// S6 (keputusan user 15 Des 2026): resume skip HANYA bila complete
+		// DENGAN ≥1 issue_url. complete TANPA issue_url (jalur crossref-only —
+		// 32-blocker: cabang lama platform≠ojs → archive GET tak pernah
+		// dicoba) = layak proses ulang; jurnal custom/wordpress ikut
+		// terproses ulang (crossref derive idempoten — issue_url tetap kosong
+		// jujur, dicatat audit; identik audit v2).
+		if !cfg.Refresh && targets[i].Complete && targets[i].HasIssueURL {
 			rep.Skip++
 			continue
 		}
@@ -274,8 +283,13 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 	}
 	issns := issnList(t)
 
-	// ── Non-OJS (30 jurnal — approve user): Crossref derive, label jujur ──
-	if t.Platform != "ojs" {
+	// ── Non-OJS (platform custom/wordpress/static — approve user): Crossref
+	// derive, label jujur ──
+	// S6 (keputusan user 15 Des 2026): platform "unknown" DGN canonical ikut
+	// jalur OJS (home→archive dulu) — akar blocker issue_url (cabang lama
+	// platform≠ojs → archive GET tak pernah dicoba). Gagal jalur OJS →
+	// jatuh crossref-only (perilaku Fix-A1 tetap jujur).
+	if t.Platform != "ojs" && t.Platform != "unknown" {
 		if len(issns) == 0 {
 			rep.NoISSN++
 			logf("[volume] j%d %q: non-OJS TANPA ISSN — Crossref tak bisa (jujur)", t.ID, t.Name)

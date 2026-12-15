@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS journals (
 	citations_total INTEGER,
 	oai_partial INTEGER, -- doc 46 (approve user): NULL=tak diukur (OAI gagal/tanpa sinyal total), 0=terbukti lengkap/noRecordsMatch, 1=defisit record (R1/R2/R3)
 	source_page INTEGER NOT NULL,
-	ojs_status TEXT NOT NULL DEFAULT 'pending', -- pending|done|error|skip
+	ojs_status TEXT NOT NULL DEFAULT 'pending', -- pending|done|error|skip|dead (dead = S6 15 Des 2026: 404-410 permanen / gagal jaringan persisten)
 	ojs_error TEXT,
 	ojs_scraped_at TEXT,
 	content_hash TEXT NOT NULL,

@@ -1028,3 +1028,128 @@ func TestStageVolumeScopeJournalIDs(t *testing.T) {
 		t.Error("scope ID 999 tak ada — mau error target kosong")
 	}
 }
+
+// TestStageVolumeUnknownIkutOJS — S6 (keputusan user 15 Des 2026): platform
+// "unknown" dgn canonical ikut jalur OJS (home → archive → TOC), BUKAN
+// crossref-only — akar blocker issue_url (stage.go lama: platform≠ojs →
+// archive GET tak pernah dicoba). Gagal jalur OJS → crossref-only jujur
+// (perilaku lama tetap, lihat Fix-A1).
+func TestStageVolumeUnknownIkutOJS(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	base := "https://j9.test/index.php/j9"
+	seedVolume(t, st, 9, "unknown", base, "9999-8888")
+
+	g := &fakeGetter{responses: map[string]fakeResp{
+		base: {body: homeDgnArchive(base), status: 200, final: base},
+		base + "/issue/archive": {
+			body: archivePage(base, [][2]string{
+				{base + "/issue/view/2", "Vol. 12 No. 1 (Maret 2025)"},
+				{base + "/issue/view/1", "Vol. 11 No. 2 (September 2024)"},
+			}, "6"),
+			status: 200, final: base + "/issue/archive",
+		},
+		base + "/issue/archive?offset=6": {
+			body:   archivePage(base, [][2]string{{base + "/issue/view/0", "Vol. 11 No. 1 (Maret 2024)"}}, ""),
+			status: 200, final: base + "/issue/archive?offset=6",
+		},
+		crossrefURL("99998888"): {
+			body: crossrefBody(
+				crItem(12, 1, 2025, 3), crItem(12, 1, 2025, 3), crItem(12, 1, 2025, 4),
+				crItem(11, 2, 2024, 9), crItem(11, 2, 2024, 9),
+				crItem(11, 1, 2024, 3), crItem(11, 1, 2024, 3),
+			),
+			status: 200, final: crossrefURL("99998888"),
+		},
+		base + "/issue/view/2": {body: tocPage(3), status: 200, final: base + "/issue/view/2"},
+		base + "/issue/view/1": {body: tocPage(2), status: 200, final: base + "/issue/view/1"},
+		base + "/issue/view/0": {body: tocPage(2), status: 200, final: base + "/issue/view/0"},
+	}}
+
+	rep, err := RunVolumeStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("RunVolumeStage: %v", err)
+	}
+	if !rep.Verified {
+		t.Fatalf("Verified=false: %s", rep.VerifyMsg)
+	}
+	if rep.Processed != 1 || rep.ArchiveGET != 2 || rep.TOCGET != 3 || rep.CrossrefGET != 1 {
+		t.Errorf("processed=%d archiveGET=%d tocGET=%d crossrefGET=%d — mau 1/2/3/1 (unknown ikut jalur OJS)",
+			rep.Processed, rep.ArchiveGET, rep.TOCGET, rep.CrossrefGET)
+	}
+	v, ok, _ := st.VolumeStats(9)
+	if !ok || v.Source != "ojs" || !strings.Contains(v.IssuesJSON, "/issue/view/") {
+		t.Errorf("ok=%v source=%q issue_url terisi=%v — mau true/ojs/true (URL issue hanya dari archive)",
+			ok, v.Source, strings.Contains(v.IssuesJSON, "/issue/view/"))
+	}
+}
+
+// TestStageVolumeResumeWindowTanpaIssueURL — S6 (keputusan user 15 Des 2026):
+// aturan resume BARU: is_complete=1 TAPI window tanpa SATUPUN issue_url →
+// layak proses ulang (bukti 32-blocker: jalur crossref-only tak pernah
+// mengisi issue_url); complete DENGAN issue_url tetap skip (aturan lama utuh).
+func TestStageVolumeResumeWindowTanpaIssueURL(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "vol.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	base := "https://jr.test/index.php/jr"
+	seedVolume(t, st, 7, "unknown", base, "7777-6666")
+
+	// Baris lengkap DENGAN issue_url → skip + 0 GET (aturan lama utuh).
+	if err := st.UpsertVolumeStats(storage.VolumeStatsRow{
+		JournalID: 7, AnchorYear: 2025, WindowStart: 2023, WindowEnd: 2025,
+		IssuesJSON:     `[{"vol":12,"no":1,"year":2025,"issue_url":"https://jr.test/issue/view/2"}]`,
+		Source:         "ojs",
+		IsComplete:     true,
+		ProvenanceJSON: `{"uji":"s6"}`,
+	}); err != nil {
+		t.Fatalf("seed complete+issue_url: %v", err)
+	}
+	g := &fakeGetter{responses: map[string]fakeResp{
+		base: {body: homeDgnArchive(base), status: 200, final: base},
+		base + "/issue/archive": {
+			body: archivePage(base, [][2]string{
+				{base + "/issue/view/2", "Vol. 12 No. 1 (Maret 2025)"},
+			}, ""),
+			status: 200, final: base + "/issue/archive",
+		},
+		crossrefURL("77776666"): {
+			body:   crossrefBody(crItem(12, 1, 2025, 3), crItem(12, 1, 2025, 3)),
+			status: 200, final: crossrefURL("77776666"),
+		},
+		base + "/issue/view/2": {body: tocPage(3), status: 200, final: base + "/issue/view/2"},
+	}}
+	rep1, err := RunVolumeStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("run1: %v", err)
+	}
+	if rep1.Skip != 1 || g.gets != 0 {
+		t.Errorf("run1 skip=%d gets=%d — mau 1/0 (complete + issue_url = skip)", rep1.Skip, g.gets)
+	}
+
+	// Baris lengkap TANPA issue_url (pola crossref-only — 32-blocker) →
+	// PROSES ULANG walau is_complete=1.
+	if err := st.UpsertVolumeStats(storage.VolumeStatsRow{
+		JournalID: 7, AnchorYear: 2025, WindowStart: 2023, WindowEnd: 2025,
+		IssuesJSON:     `[{"vol":12,"no":1,"year":2025}]`,
+		Source:         "crossref",
+		IsComplete:     true,
+		ProvenanceJSON: `{"uji":"s6"}`,
+	}); err != nil {
+		t.Fatalf("seed complete-tanpa-issue_url: %v", err)
+	}
+	getsBefore := g.gets
+	rep2, err := RunVolumeStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("run2: %v", err)
+	}
+	if rep2.Skip != 0 || g.gets <= getsBefore {
+		t.Errorf("run2 skip=%d gets=%d (before=%d) — mau skip=0 + GET (window tanpa issue_url = layak proses ulang)",
+			rep2.Skip, g.gets, getsBefore)
+	}
+}

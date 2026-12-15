@@ -269,9 +269,10 @@ func TestStageQ2NestedFeePage(t *testing.T) {
 	if strings.Contains(fees, "nested_searched") {
 		t.Errorf("author_fees = %q — TANPA marker: tarif ketemu = HasFee final (skip by feeUnexplored)", fees)
 	}
-	// GET: kandidat home (1) + about level-1 (1) + fee level-2 (1) = 3.
-	if g.gets != 3 {
-		t.Errorf("GET = %d, want 3 (home + about + fee)", g.gets)
+	// GET: kandidat home (1) + about level-1 (1) + fee level-2 (1) +
+	// probe OAI S6 (1 — j1 resolved tanpa oai_url) = 4.
+	if g.gets != 4 {
+		t.Errorf("GET = %d, want 4 (home + about + fee + probe OAI S6)", g.gets)
 	}
 	if !rep.Verified {
 		t.Errorf("Verified = false (%s)", rep.VerifyMsg)
@@ -945,21 +946,22 @@ func TestStageOjsParalel(t *testing.T) {
 	// 5 jurnal → skip 1 (j4) + nocand 1 (j2) + resolved 2 (j1 fee + j5
 	// no-fee-page) + nocanon 1 (j3 404); drift 0 (Σ kategori = target).
 	// GET: j1 = 2 kandidat + 2 policy (fees + about lolos filter — score 0
-	// tetap sah §7.3) · j3 = 1 · j5 = 1 home + 1 policy about = 7 total,
-	// PolicyGET = 3. VERIFIED hijau (db 3 = skip 1 + resolved 2).
+	// tetap sah §7.3) + 1 probe OAI S6 · j3 = 1 · j5 = 1 home + 1 policy
+	// about + 1 probe OAI S6 = 9 total, PolicyGET = 3, OAIGET = 2.
+	// VERIFIED hijau (db 3 = skip 1 + resolved 2).
 	if repS.Target != 5 || repS.Skip != 1 || repS.NoCandidate != 1 ||
 		repS.Resolved != 2 || repS.NoCanonical != 1 || repS.Err != 0 ||
 		repS.Unreachable != 0 || repS.FeesFound != 1 || repS.NoFeePage != 1 ||
 		repS.PolicyGET != 3 || repS.PolicyErr != 0 || repS.PolicyPartial != 0 ||
-		repS.Repaired != 0 || repS.FixtureCand != 0 || !repS.Verified {
-		t.Errorf("serial report = %+v — mau target=5 skip=1 nocand=1 resolved=2 nocanon=1 fees=1 nofeepage=1 policyGET=3 verified=true",
+		repS.Repaired != 0 || repS.FixtureCand != 0 || repS.OAIGET != 2 || !repS.Verified {
+		t.Errorf("serial report = %+v — mau target=5 skip=1 nocand=1 resolved=2 nocanon=1 fees=1 nofeepage=1 policyGET=3 oaiGET=2 verified=true",
 			*repS)
 	}
 	if !reflect.DeepEqual(gS.hits, gP.hits) {
 		t.Errorf("pola GET paralel ≠ serial:\n serial  =%v\n paralel =%v", gS.hits, gP.hits)
 	}
-	if gS.gets != 7 || gP.gets != 7 {
-		t.Errorf("GET serial/paralel = %d/%d — mau 7/7", gS.gets, gP.gets)
+	if gS.gets != 9 || gP.gets != 9 {
+		t.Errorf("GET serial/paralel = %d/%d — mau 9/9 (7 + 2 probe OAI S6)", gS.gets, gP.gets)
 	}
 	// Tulis DB identik: flags · author_fees · provenance (tanpa timestamp) ·
 	// kandidat journal_urls (tanpa checked_at) · baris policy (tanpa checked_at).
@@ -977,5 +979,133 @@ func TestStageOjsParalel(t *testing.T) {
 				t.Errorf("j%d hanya ada di paralel", id)
 			}
 		}
+	}
+}
+
+// bacaStatus = baca journals.ojs_status + ojs_scraped_at (getter S6).
+func bacaStatus(t *testing.T, st *storage.Store, id int64) (string, string) {
+	t.Helper()
+	got, at, err := st.OjsStatus(id)
+	if err != nil {
+		t.Fatalf("OjsStatus j%d: %v", id, err)
+	}
+	return got, at
+}
+
+// TestStageOjsStatusTulis — S6 (keputusan user 15 Des 2026): penulis
+// journals.ojs_status dari driver stage OJS: terminal sukses → 'done' +
+// ojs_scraped_at · 404-410 permanen (semua kandidat final) → 'dead' ·
+// network PERTAMA → tetap 'pending' (transien, rerun wajib) · gagal LAGI
+// (pernah di-GET sebelumnya) → 'dead'. D4 utuh: status = cermin hasil
+// stage nyata, bukan tebakan.
+func TestStageOjsStatusTulis(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "status.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedJournal(t, st, 1, map[string]string{"https://j1.test/": "sinta"}, "")
+	seedJournal(t, st, 2, map[string]string{"https://j2.test/": "sinta"}, "")
+	seedJournal(t, st, 3, map[string]string{"https://j3.test/": "sinta"}, "")
+
+	g := &fakeGetter{responses: map[string]fakeResp{
+		"https://j1.test/": {body: homeOJS(false), status: 200, final: "https://j1.test/"},
+		"https://j2.test/": {status: 404, final: "https://j2.test/"},
+		"https://j3.test/": {err: errNet{}},
+	}}
+
+	// Run-1: j1 terminal (canonical + policy 404 jujur) → done; j2 404
+	// permanen → dead; j3 network pertama → tetap pending (rerun).
+	rep1, err := RunOJSStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("run-1: %v", err)
+	}
+	if rep1.Resolved != 1 || rep1.NoCanonical != 1 || rep1.Err != 1 {
+		t.Errorf("run-1 resolved=%d noCanonical=%d err=%d — mau 1/1/1",
+			rep1.Resolved, rep1.NoCanonical, rep1.Err)
+	}
+	if s, at := bacaStatus(t, st, 1); s != "done" || at == "" {
+		t.Errorf("j1: status=%q scraped=%q — mau done + ojs_scraped_at", s, at)
+	}
+	if s, at := bacaStatus(t, st, 2); s != "dead" || at == "" {
+		t.Errorf("j2: status=%q scraped=%q — mau dead (404 permanen) + ojs_scraped_at", s, at)
+	}
+	if s, at := bacaStatus(t, st, 3); s != "pending" || at != "" {
+		t.Errorf("j3: status=%q scraped=%q — mau pending (transien pertama)", s, at)
+	}
+
+	// Run-2: j3 di-GET lagi & gagal lagi = PERSISTEN → 'dead' (tetap tanpa
+	// terminal — pemulihan bila host bangkit menulis ulang status).
+	if _, err := RunOJSStage(st, StageConfig{Client: g, RetryDelay: 0}); err != nil {
+		t.Fatalf("run-2: %v", err)
+	}
+	if s, at := bacaStatus(t, st, 3); s != "dead" || at == "" {
+		t.Errorf("j3 run-2: status=%q scraped=%q — mau dead (gagal ≥2 run berturut)", s, at)
+	}
+}
+
+// TestStageOjsOAI — S6 (keputusan user 15 Des 2026): penulis
+// journal_source_profile.oai_url — (1) copy garuda_oai_url bila terisi
+// (TANPA GET /oai); (2) GET verifikasi {canonical}/oai?verb=Identify saat
+// stage OJS (delay T5 via client) → 200 + XML OAI-PMH → isi; gagal →
+// biarkan kosong (jujur). nol GET di luar run.
+func TestStageOjsOAI(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "oai.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedJournal(t, st, 1, map[string]string{"https://j1.test/": "sinta"}, "")
+	seedJournal(t, st, 2, map[string]string{"https://j2.test/": "sinta"}, "")
+	seedJournal(t, st, 3, map[string]string{"https://j3.test/": "sinta"}, "")
+	// j1: garuda_oai_url terisi — baris enrichment disiapkan dulu (pola
+	// SetSubjectCanonical: ON CONFLICT DO NOTHING).
+	if err := st.SetSubjectCanonical(1, ""); err != nil {
+		t.Fatalf("siap enrichment: %v", err)
+	}
+	if err := st.UpdateViewLinks(1, "", "https://j1.test/oai"); err != nil {
+		t.Fatalf("UpdateViewLinks: %v", err)
+	}
+
+	g := &fakeGetter{responses: map[string]fakeResp{
+		"https://j1.test/": {body: homeOJS(false), status: 200, final: "https://j1.test/"},
+		"https://j2.test/": {body: homeOJS(false), status: 200, final: "https://j2.test/"},
+		"https://j3.test/": {body: homeOJS(false), status: 200, final: "https://j3.test/"},
+		"https://j2.test/oai?verb=Identify": {
+			body: []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+  <responseDate>2026-12-15T00:00:00Z</responseDate>
+  <Identify><repositoryName>Jurnal</repositoryName></Identify>
+</OAI-PMH>`),
+			status: 200, final: "https://j2.test/oai?verb=Identify",
+		},
+		// j3: /oai tak ada di mock → 404 jujur (default fakeGetter)
+	}}
+
+	rep, err := RunOJSStage(st, StageConfig{Client: g, RetryDelay: 0})
+	if err != nil {
+		t.Fatalf("RunOJSStage: %v", err)
+	}
+	// (1) copy persis garuda_oai_url — TANPA GET /oai.
+	if oai, _ := st.GetSourceOAI(1); oai != "https://j1.test/oai" {
+		t.Errorf("j1 oai_url=%q — mau salinan persis garuda_oai_url", oai)
+	}
+	if n := g.hits["https://j1.test/oai?verb=Identify"]; n != 0 {
+		t.Errorf("j1 GET /oai = %d — mau 0 (copy, tanpa probe)", n)
+	}
+	// (2) probe sukses → isi {canonical}/oai (tanpa query).
+	if oai, _ := st.GetSourceOAI(2); oai != "https://j2.test/oai" {
+		t.Errorf("j2 oai_url=%q — mau https://j2.test/oai (hasil probe)", oai)
+	}
+	// gagal → kosong jujur (tapi GET tetap tercatat di report).
+	if oai, _ := st.GetSourceOAI(3); oai != "" {
+		t.Errorf("j3 oai_url=%q — mau kosong (probe 404)", oai)
+	}
+	if rep.OAIGET != 2 {
+		t.Errorf("OAIGET=%d — mau 2 (probe j2+j3; j1 copy tanpa GET)", rep.OAIGET)
+	}
+	if g.hits["https://j2.test/oai?verb=Identify"] != 1 || g.hits["https://j3.test/oai?verb=Identify"] != 1 {
+		t.Errorf("hits probe j2/j3 = %d/%d — mau 1/1",
+			g.hits["https://j2.test/oai?verb=Identify"], g.hits["https://j3.test/oai?verb=Identify"])
 	}
 }

@@ -218,16 +218,27 @@ type VolumeTarget struct {
 	EISSN     string // fallback bila print kosong / 404 permanen (Fix-D)
 	Canonical string // source_profile.canonical_url (SOURCE_RESOLVED)
 	Complete  bool   // resume: baris journal_volume_stats is_complete=1
+	// HasIssueURL (S6 15 Des 2026): window (kolom issues) memuat ≥1 issue_url.
+	// Resume skip = Complete && HasIssueURL — complete TANPA issue_url (jalur
+	// crossref-only; akar blocker 32 jurnal) = layak proses ulang.
+	HasIssueURL bool
 }
 
 // VolumeTargets = jurnal scope -rank utk driver stage volume, urut id. Target
 // termasuk TANPA canonical (driver kategori NoCanonical jujur — 0 GET).
+// HasIssueURL dihitung via EXISTS json_each atas SEMUA entri issues (tak
+// bergantung platform — fakta baris, bukan tebakan jalur).
 func (s *Store) VolumeTargets(ranks []int) ([]VolumeTarget, error) {
 	where, args := rankWhere(ranks)
 	rows, err := s.db.Query(`
 		SELECT j.id, j.name, COALESCE(j.print_issn, ''), COALESCE(j.electronic_issn, ''),
 		       COALESCE(sp.platform, ''), COALESCE(sp.canonical_url, ''),
-		       CASE WHEN vs.is_complete = 1 THEN 1 ELSE 0 END
+		       CASE WHEN vs.is_complete = 1 THEN 1 ELSE 0 END,
+		       CASE WHEN EXISTS (
+		           SELECT 1 FROM journal_volume_stats vs2, json_each(COALESCE(vs2.issues, '[]')) je
+		           WHERE vs2.journal_id = j.id
+		             AND COALESCE(json_extract(je.value, '$.issue_url'), '') <> ''
+		       ) THEN 1 ELSE 0 END
 		FROM journals j
 		LEFT JOIN journal_source_profile sp ON sp.journal_id = j.id
 		LEFT JOIN journal_volume_stats vs ON vs.journal_id = j.id`+where+`
@@ -239,12 +250,13 @@ func (s *Store) VolumeTargets(ranks []int) ([]VolumeTarget, error) {
 	var out []VolumeTarget
 	for rows.Next() {
 		var t VolumeTarget
-		var comp int
+		var comp, hasURL int
 		if err := rows.Scan(&t.ID, &t.Name, &t.ISSN, &t.EISSN,
-			&t.Platform, &t.Canonical, &comp); err != nil {
+			&t.Platform, &t.Canonical, &comp, &hasURL); err != nil {
 			return nil, err
 		}
 		t.Complete = comp == 1
+		t.HasIssueURL = hasURL == 1
 		out = append(out, t)
 	}
 	return out, rows.Err()

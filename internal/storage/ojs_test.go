@@ -244,3 +244,68 @@ func TestMarkCanonicalURL(t *testing.T) {
 		t.Error("url bukan kandidat harus ditolak")
 	}
 }
+
+// TestSetOjsStatusDanSetSourceOAI — S6 (keputusan user 15 Des 2026): writer
+// baru journals.ojs_status (whitelist + nilai 'dead' — komentar skema
+// sqlite.go ikut diperbarui) & journal_source_profile.oai_url (fill-if-empty:
+// salinan garuda/hasil probe pertama TAK boleh tertimpa rerun).
+func TestSetOjsStatusDanSetSourceOAI(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "s6.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.UpsertJournals([]sinta.Journal{{ID: 1, Name: "Jurnal S6", SintaRank: 1, SourcePage: 1}}); err != nil {
+		t.Fatalf("UpsertJournals: %v", err)
+	}
+
+	// ---- ojs_status: default 'pending' tanpa scraped_at ----
+	got, at, err := st.OjsStatus(1)
+	if err != nil || got != "pending" || at != "" {
+		t.Fatalf("default: status=%q scraped=%q err=%v — mau pending/''/nil", got, at, err)
+	}
+	// 'dead' (S6) lolos whitelist + ojs_scraped_at terisi (pernah diproses).
+	if err := st.SetOjsStatus(1, "dead"); err != nil {
+		t.Fatalf("SetOjsStatus dead: %v", err)
+	}
+	if got, at, err = st.OjsStatus(1); err != nil || got != "dead" || at == "" {
+		t.Errorf("dead: status=%q scraped=%q err=%v — mau dead + scraped_at", got, at, err)
+	}
+	// 'done' menimpa 'dead' (pemulihan jujur bila host bangkit → terminal).
+	if err := st.SetOjsStatus(1, "done"); err != nil {
+		t.Fatalf("SetOjsStatus done: %v", err)
+	}
+	if got, _, _ = st.OjsStatus(1); got != "done" {
+		t.Errorf("status=%q, want done", got)
+	}
+	// Guard whitelist: nilai asing ditolak, status lama TAK berubah.
+	if err := st.SetOjsStatus(1, "bogus"); err == nil {
+		t.Error("status 'bogus' di luar whitelist harus ditolak")
+	}
+	if got, _, _ = st.OjsStatus(1); got != "done" {
+		t.Errorf("setelah guard: status=%q, want tetap done", got)
+	}
+
+	// ---- oai_url: fill-if-empty ----
+	if err := st.UpsertSourceProfile(SourceProfile{
+		JournalID: 1, Platform: "ojs", Evidence: "open-journal-systems",
+		CanonicalURL: "https://s6.id/",
+	}); err != nil {
+		t.Fatalf("UpsertSourceProfile: %v", err)
+	}
+	if err := st.SetSourceOAI(1, "https://s6.id/oai"); err != nil {
+		t.Fatalf("SetSourceOAI: %v", err)
+	}
+	// Isi kedua TIDAK menimpa (jaga 169 salinan garuda + hasil probe pertama).
+	if err := st.SetSourceOAI(1, "https://lain.id/oai"); err != nil {
+		t.Fatalf("SetSourceOAI ulang: %v", err)
+	}
+	oai, err := st.GetSourceOAI(1)
+	if err != nil || oai != "https://s6.id/oai" {
+		t.Errorf("oai_url=%q err=%v — mau https://s6.id/oai (fill-if-empty)", oai, err)
+	}
+	// Tanpa baris profile → error jujur (driver selalu tulis profile dulu).
+	if err := st.SetSourceOAI(999, "https://x.id/oai"); err == nil {
+		t.Error("profile tak ada harus ditolak")
+	}
+}

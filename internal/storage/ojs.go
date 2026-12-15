@@ -59,6 +59,91 @@ func (s *Store) UpsertSourceProfile(p SourceProfile) error {
 	return nil
 }
 
+// ==== S6 (keputusan user 15 Des 2026) — penulis oai_url & ojs_status ====
+
+// SetSourceOAI menulis journal_source_profile.oai_url FILL-IF-EMPTY: hanya
+// bila masih kosong — salinan garuda_oai_url & hasil probe pertama tak boleh
+// tertimpa rerun (keputusan S6: nol GET di luar run). Error jujur bila baris
+// profile belum ada (driver selalu UpsertSourceProfile dulu).
+func (s *Store) SetSourceOAI(journalID int64, oaiURL string) error {
+	if strings.TrimSpace(oaiURL) == "" {
+		return fmt.Errorf("source_oai: url kosong (journal %d)", journalID)
+	}
+	res, err := s.db.Exec(`UPDATE journal_source_profile SET oai_url = ?
+		WHERE journal_id = ? AND COALESCE(oai_url, '') = ''`, oaiURL, journalID)
+	if err != nil {
+		return fmt.Errorf("source_oai: tulis j%d: %w", journalID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		// Bisa = sudah terisi (fill-if-empty idempoten) ATAU baris profile
+		// tak ada — bedakan supaya jujur.
+		var ada int
+		if err := s.db.QueryRow(
+			`SELECT COUNT(*) FROM journal_source_profile WHERE journal_id = ?`,
+			journalID,
+		).Scan(&ada); err != nil {
+			return err
+		}
+		if ada == 0 {
+			return fmt.Errorf("source_oai: baris profile journal %d tak ada (UpsertSourceProfile dulu)", journalID)
+		}
+	}
+	return nil
+}
+
+// GetSourceOAI = baca journal_source_profile.oai_url ("" = kosong/tak ada).
+func (s *Store) GetSourceOAI(journalID int64) (string, error) {
+	var oai sql.NullString
+	err := s.db.QueryRow(
+		`SELECT oai_url FROM journal_source_profile WHERE journal_id = ?`, journalID,
+	).Scan(&oai)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("source_oai: baca j%d: %w", journalID, err)
+	}
+	return oai.String, nil
+}
+
+// ojsStatusWhitelist = nilai sah journals.ojs_status (komentar DDL sqlite.go;
+// S6 15 Des 2026 menambah 'dead' = gagal persisten: 404-410 permanen ATAU
+// gagal jaringan ≥2 run berturut). Guard = anti typo/drift (pola policyTypes).
+var ojsStatusWhitelist = map[string]bool{
+	"pending": true, "done": true, "error": true, "skip": true, "dead": true,
+}
+
+// SetOjsStatus menulis journals.ojs_status + ojs_scraped_at (kapan stage ojs
+// terakhir memproses jurnal — ikut terisi utk 'dead' juga: memang diproses).
+// Idempotent: rerun menimpa dgn hasil stage TERBARU (done→dead saat mati;
+// dead→done saat bangkit — pemulihan jujur, tanpa skip hard-block).
+func (s *Store) SetOjsStatus(journalID int64, status string) error {
+	if !ojsStatusWhitelist[status] {
+		return fmt.Errorf("ojs_status: %q di luar whitelist pending|done|error|skip|dead (journal %d)", status, journalID)
+	}
+	_, err := s.db.Exec(`UPDATE journals SET ojs_status = ?, ojs_scraped_at = ? WHERE id = ?`,
+		status, nowUTC(), journalID)
+	if err != nil {
+		return fmt.Errorf("ojs_status: tulis j%d: %w", journalID, err)
+	}
+	return nil
+}
+
+// OjsStatus = baca journals.ojs_status + ojs_scraped_at (getter verifikasi S6).
+func (s *Store) OjsStatus(journalID int64) (status, scrapedAt string, err error) {
+	err = s.db.QueryRow(
+		`SELECT ojs_status, COALESCE(ojs_scraped_at, '') FROM journals WHERE id = ?`, journalID,
+	).Scan(&status, &scrapedAt)
+	if err != nil {
+		return "", "", fmt.Errorf("ojs_status: baca j%d: %w", journalID, err)
+	}
+	return status, scrapedAt, nil
+}
+
 // PolicyPrev = status & waktu cek terakhir SATU baris journal_policy (bahan
 // deteksi policy-GET persisten — Opsi 2 approve 13 Okt; pola OjsCand utk
 // journal_urls). Konvensi journal_policy: http_status int — 0 = tak ada
@@ -227,6 +312,8 @@ type OjsTarget struct {
 	PISSN      string    // journals.print_issn (TRIM) — fallback repair A3
 	Candidates []OjsCand // journal_urls kind=ojs, urut url (deterministik)
 	AuthorFees string    // isi journals.author_fees ("" = belum pernah) — Q2: deteksi raw-only BELUM ditelusuri depth-2
+	OAIURL     string    // journal_source_profile.oai_url (S6 — "" = belum terisi → layak probe/copy)
+	GarudaOAI  string    // journal_enrichment.garuda_oai_url (S6 — terisi → copy tanpa GET)
 }
 
 // OjsTargets = jurnal scope -rank utk driver stage ojs, urut id. Kandidat =
@@ -234,7 +321,8 @@ type OjsTarget struct {
 // (bila belum ada di journal_urls; driver UpsertJournalURL dulu sebelum
 // MarkCanonicalURL). OjsURL (A1) = bahan kandidat "sinta" di dedupe — bukan
 // kandidat langsung (dedupe + cap maxCand di driver). Resume: Resolved=true
-// bila flags memuat SOURCE_RESOLVED.
+// bila flags memuat SOURCE_RESOLVED. S6: OAIURL/GarudaOAI = bahan penulis
+// oai_url (probe/copy — keputusan user 15 Des 2026).
 func (s *Store) OjsTargets(ranks []int) ([]OjsTarget, error) {
 	where, args := rankWhere(ranks)
 	rows, err := s.db.Query(`
@@ -244,10 +332,13 @@ func (s *Store) OjsTargets(ranks []int) ([]OjsTarget, error) {
 		       TRIM(COALESCE(j.ojs_url, '')),
 		       TRIM(COALESCE(j.electronic_issn, '')),
 		       TRIM(COALESCE(j.print_issn, '')),
-		       COALESCE(j.author_fees, '')
+		       COALESCE(j.author_fees, ''),
+		       COALESCE(sp.oai_url, ''),
+		       COALESCE(e.garuda_oai_url, '')
 		FROM journals j
 		LEFT JOIN phase2_progress p ON p.journal_id = j.id
-		LEFT JOIN journal_enrichment e ON e.journal_id = j.id`+where+`
+		LEFT JOIN journal_enrichment e ON e.journal_id = j.id
+		LEFT JOIN journal_source_profile sp ON sp.journal_id = j.id`+where+`
 		ORDER BY j.id`, args...)
 	if err != nil {
 		return nil, err
@@ -257,7 +348,8 @@ func (s *Store) OjsTargets(ranks []int) ([]OjsTarget, error) {
 	for rows.Next() {
 		var t OjsTarget
 		var res int
-		if err := rows.Scan(&t.ID, &t.Name, &res, &t.HomeURL, &t.OjsURL, &t.EISSN, &t.PISSN, &t.AuthorFees); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &res, &t.HomeURL, &t.OjsURL, &t.EISSN, &t.PISSN,
+			&t.AuthorFees, &t.OAIURL, &t.GarudaOAI); err != nil {
 			return nil, err
 		}
 		t.Resolved = res == 1
