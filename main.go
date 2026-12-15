@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -709,6 +710,24 @@ func main() {
 	}
 	if stagesInclude(*stages, "pdf") {
 		log.Println("[info] stage pdf = DIBATALKAN (keputusan user 14 Okt 2026: ABORT full-text — doc 43 §1; slot fakenya dialihkan ke keyword extraction, sudah tuntas) — tidak dijalankan: tanpa GET, tanpa data baru")
+	}
+
+	// ── S4 — label bahasa (spek v2.1 §S4): isi language_detected via CLI
+	// langdetect Python (seed=0, aturan N14) — SATU kali di akhir run,
+	// fill-only idempoten; label sumber tidak dimigrasi. Mesin mati saat
+	// ada kandidat → stageErr (jujur), bukan unknown massal diam-diam.
+	if store != nil && !stopflag.Stopped() {
+		if nLang, errLang := store.FillLanguageDetected(context.Background()); errLang != nil {
+			if stageErr == nil {
+				stageErr = errLang
+			} else {
+				stageErr = fmt.Errorf("%w; S4: %v", stageErr, errLang)
+			}
+		} else if nLang > 0 {
+			log.Printf("[S4] language_detected terisi: %d baris (langdetect seed=0, aturan N14)", nLang)
+		} else {
+			log.Println("[S4] language_detected: nol baris kosong (idempoten)")
+		}
 	}
 
 	log.Print(metrics.Default.Report())

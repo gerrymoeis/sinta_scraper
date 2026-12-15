@@ -396,6 +396,7 @@ func addIncColumns(db *sql.DB) error {
 		{"article_authors", "affiliation TEXT"},
 		{"article_authors", "orcid TEXT"},
 		{"articles", "abstract_status TEXT"},
+		{"articles", "language_detected TEXT"}, // S4: label bahasa (langdetect seed=0 — spek v2.1 §S4)
 	} {
 		kolom := strings.Fields(m.deklarasi)[0]
 		var n int
