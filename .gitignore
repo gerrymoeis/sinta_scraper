@@ -1,5 +1,8 @@
 # Output runtime — hasil run, bukan source
-/data/
+# (/data/* + negasi: pola /data/ menutup direktori → isinya tak bisa
+# di-kecualikan lagi — git tak bisa re-include di dalam direktori ter-ignore)
+/data/*
+!/data/hostmap-manual.json
 /garuda/
 *.log
 /metrics.json

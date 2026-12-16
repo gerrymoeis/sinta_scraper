@@ -1,0 +1,12 @@
+{
+  "_doc": "Tahap B1 hostmap (approve user 16 Des 2026) — kandidat host pengganti per jurnal untuk stage -stages=hostmap. Tiap kandidat diverifikasi ISSN otomatis oleh scraper (halaman kandidat wajib memuat ISSN jurnal tsb) sebelum dipakai. Sumber kandidat = riset Tahap A 16 Des (probe manual): j896 IJOG (host lama ijog.bgl.esdm.go.id DNS mati) · j666 Jurnal Permi (host lama jurnal.permi.or.id DNS mati). Jurnal lain (j741/j990 scholarhub, j998 ugm) sudah punya origin hidup di journal_urls → tier-1 otomatis, tak perlu kurasi manual.",
+  "journals": {
+    "896": [
+      "https://ijog.geologi.esdm.go.id",
+      "https://journal.esdm.go.id/ijog"
+    ],
+    "666": [
+      "https://jurnal.permi.id"
+    ]
+  }
+}

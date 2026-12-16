@@ -71,6 +71,12 @@ type StageConfig struct {
 	Logf           func(format string, args ...any)
 	Now            time.Time // inject utk lisensi embargo (0 = time.Now — test deterministik)
 
+	// ==== Tahap B1 hostmap (approve user 16 Des 2026): base API tier
+	// resolver — "" = default publik (test inject mock → hermetis).
+	CrossrefBase string // Crossref resource.primary.URL (resolve doi.org)
+	OpenAlexBase string // OpenAlex by DOI (landing + pdf mirror)
+	WaybackBase  string // Wayback available API
+
 	// ==== S5 (spec v2.1 §S5): staging raw_* ====
 	// Diisi processCorpusJournal per jurnal (cfg by-value → lokal antar-worker,
 	// nol race); Store=nil = staging mati (test lama tanpa S5 tetap jalan —

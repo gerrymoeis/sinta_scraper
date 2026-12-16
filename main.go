@@ -58,6 +58,7 @@ func main() {
 	t0Recheck := flag.Bool("t0-recheck", true, "guard L2: re-check TotalRecords (T0) dengan +1 request saat fixpoint berhenti dgn defisit (plateau/maks-round/tanpa-kandidat) — deteksi perubahan total server di tengah run, bukan blocker round tambahan (doc 26)")
 	recoverKatalog := flag.String("recover-katalog", "", "path db katalog ekspektasi utk publisher recovery (L3): missing ID = katalog \\ run → resolve affiliation_url (offline) → crawl /journals/index/{affid} (kosong = mati; first-run buta dilewati, R9 doc 23; doc 27)")
 	recoverMaxPages := flag.Int("recover-max-pages", 20, "cap total halaman partition selama publisher recovery — backstop, bukan sweep penuh (doc 27)")
+	hostmapManual := flag.String("hostmap-manual", "data/hostmap-manual.json", "path file mapping kandidat host pengganti utk stage hostmap (JSON: {\"journals\":{\"<jid>\":[\"https://…\"]}}) — tiap kandidat diverifikasi ISSN otomatis; file hilang = stage jalan tanpa kandidat manual (Tahap B1)")
 
 	flag.Parse()
 	// -status (Tahap 2b): handler AWAL sebelum setup log — nol GET, nol
@@ -226,7 +227,7 @@ func main() {
 	var store *storage.Store
 	if stagesInclude(*stages, "sinta") || stagesInclude(*stages, "garuda") || stagesInclude(*stages, "ojs") ||
 		stagesInclude(*stages, "volume") || stagesInclude(*stages, "corpus") || stagesInclude(*stages, "abstract") ||
-		stagesInclude(*stages, "toc") {
+		stagesInclude(*stages, "toc") || stagesInclude(*stages, "hostmap") {
 		s, err := storage.Open(*dbPath)
 		if err != nil {
 			log.Fatalf("GAGAL: buka db: %v", err)
@@ -642,6 +643,53 @@ func main() {
 		log.Println("stage toc tidak diminta (-stages), dilewati")
 	}
 
+	// ── Stage hostmap (Tahap B1 — approve user 16 Des 2026): perbaiki
+	// article_url HOST MATI → padanan hidup (rantai tier substitusi →
+	// openalex → browse-toc → oai → site-search → wayback; jejak provenance
+	// $.hostfix[]). URUTAN WAJIB: SETELAH toc (baris baru ikut kandidat) &
+	// SEBELUM abstract (URL diperbaiki dulu → backfill abstrak bisa mengisi
+	// 106 baris gagal host mati).
+	if stagesInclude(*stages, "hostmap") && !stopflag.Stopped() {
+		log.Printf("stage hostmap: perbaiki article_url host mati → padanan hidup — kandidat = abstract NULL + punya URL + non-oai")
+		hmStart := time.Now()
+		hg := garuda.NewClient("hostmap", *userAgent, *minDelay, *maxDelay)
+		hmRes, hmErr := corpus.RunHostMap(store, corpus.StageConfig{
+			Client:     hg,
+			Solver:     hg,       // mirror abstract: 403 CF → tls-client + BrowserSolve (jalur normal tetap GetPlain murni)
+			SolverMode: true,     // C3b-C (approve 27 Okt) — kandidat landing rawan CF Managed Challenge
+			Workers:    *workers, // pool per-JURNAL (kandidat+ISSN+indeks OAI dihitung sekali)
+			RetryDelay: 2 * time.Second,
+			MaxPages:   *oaiMaxPages, // cap halaman resumption OAI (tier oai-map)
+			Logf:       log.Printf,
+		}, *hostmapManual)
+		log.Printf("stage hostmap durasi: %.1fs", time.Since(hmStart).Seconds())
+		switch {
+		case hmErr != nil:
+			log.Printf("stage hostmap GAGAL: %v", hmErr)
+			if stageErr == nil {
+				stageErr = hmErr
+			}
+		case stopflag.Stopped() && !hmRes.Verified:
+			log.Printf("stage hostmap DIHENTIKAN (stop diminta): %s", hmRes.VerifyMsg)
+		case !hmRes.Verified:
+			log.Printf("stage hostmap BELUM LENGKAP: %s", hmRes.VerifyMsg)
+			log.Printf("resume: kandidat idempoten (URL sama tak diulang) — jalankan: %s",
+				resumeCommand(os.Args, *dbPath))
+			if stageErr == nil {
+				stageErr = fmt.Errorf("stage hostmap belum lengkap: %s", hmRes.VerifyMsg)
+			}
+		}
+		if hmRes != nil {
+			log.Printf("[RINGKASAN] hostmap: target=%d hidup=%d substitusi=%d openalex=%d browse=%d oai=%d site_search=%d wayback=%d",
+				hmRes.Target, hmRes.Hidup, hmRes.Substitusi, hmRes.OpenAlex, hmRes.Browse, hmRes.OAI, hmRes.SiteSearch, hmRes.Wayback)
+			log.Printf("[RINGKASAN] hostmap: notfound=%d tanpa_padanan=%d gagal=%d get=%d",
+				hmRes.NotFound, hmRes.TanpaPadanan, hmRes.Gagal, hmRes.GET)
+			log.Printf("[RINGKASAN] hostmap: verifikasi %s", hmRes.VerifyMsg)
+		}
+	} else if stagesInclude(*stages, "hostmap") {
+		log.Println("stage hostmap dilewati — stop diminta")
+	}
+
 	// ── Stage abstract (A5 — doc 47 §7): backfill abstrak dari landing ──
 	// URUTAN WAJIB: SETELAH corpus — upsert corpus menimpa abstract ke NULL
 	// (UpsertArticle: abstract_id = excluded.abstract_id) → kandidat A5 hilang
@@ -923,12 +971,12 @@ func validStages(v string) error {
 	if v == "all" {
 		return nil
 	}
-	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true}
+	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true, "hostmap": true}
 	seen := map[string]bool{}
 	for _, tok := range strings.Split(v, ",") {
 		tok = strings.TrimSpace(tok)
 		if !valid[tok] {
-			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,pdf | all)", tok)
+			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,toc,hostmap,pdf | all)", tok)
 		}
 		if seen[tok] {
 			return fmt.Errorf("-stages stage %q duplikat", tok)
