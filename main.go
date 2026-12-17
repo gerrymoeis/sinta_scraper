@@ -227,7 +227,7 @@ func main() {
 	var store *storage.Store
 	if stagesInclude(*stages, "sinta") || stagesInclude(*stages, "garuda") || stagesInclude(*stages, "ojs") ||
 		stagesInclude(*stages, "volume") || stagesInclude(*stages, "corpus") || stagesInclude(*stages, "abstract") ||
-		stagesInclude(*stages, "toc") || stagesInclude(*stages, "hostmap") {
+		stagesInclude(*stages, "toc") || stagesInclude(*stages, "hostmap") || stagesInclude(*stages, "enrich") {
 		s, err := storage.Open(*dbPath)
 		if err != nil {
 			log.Fatalf("GAGAL: buka db: %v", err)
@@ -690,6 +690,27 @@ func main() {
 		log.Println("stage hostmap dilewati — stop diminta")
 	}
 
+	// ── Stage enrich E1 (spec enrichment §E1 — approve user 17 Des 2026):
+	// published_date + deposited_date dari re-parse raw_crossref DUA ROUTE
+	// — OFFLINE (tanpa GET; D97: raw = bahan). Idempoten: rerun nilai sama.
+	if stagesInclude(*stages, "enrich") && !stopflag.Stopped() {
+		log.Printf("stage enrich (E1): published_date+deposited_date — re-parse offline raw_crossref (2 route)")
+		eStart := time.Now()
+		enRes, enErr := corpus.RunEnrichStage(store, log.Printf)
+		log.Printf("stage enrich durasi: %.1fs", time.Since(eStart).Seconds())
+		if enErr != nil {
+			log.Printf("stage enrich GAGAL: %v", enErr)
+			if stageErr == nil {
+				stageErr = enErr
+			}
+		}
+		log.Printf("[RINGKASAN] enrich: raw=%d decode_gagal=%d grup=%d grup_unik=%d target=%d update=%d published=%d deposited=%d",
+			enRes.RawCrossref, enRes.DecodeGagal, enRes.GrupSelect, enRes.GrupUnik,
+			enRes.Target, enRes.Updated, enRes.PublishedSet, enRes.DepositedSet)
+	} else if stagesInclude(*stages, "enrich") {
+		log.Println("stage enrich dilewati — stop diminta")
+	}
+
 	// ── Stage abstract (A5 — doc 47 §7): backfill abstrak dari landing ──
 	// URUTAN WAJIB: SETELAH corpus — upsert corpus menimpa abstract ke NULL
 	// (UpsertArticle: abstract_id = excluded.abstract_id) → kandidat A5 hilang
@@ -971,12 +992,12 @@ func validStages(v string) error {
 	if v == "all" {
 		return nil
 	}
-	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true, "hostmap": true}
+	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true, "hostmap": true, "enrich": true}
 	seen := map[string]bool{}
 	for _, tok := range strings.Split(v, ",") {
 		tok = strings.TrimSpace(tok)
 		if !valid[tok] {
-			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,toc,hostmap,pdf | all)", tok)
+			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,toc,hostmap,enrich,pdf | all)", tok)
 		}
 		if seen[tok] {
 			return fmt.Errorf("-stages stage %q duplikat", tok)
