@@ -200,6 +200,11 @@ CREATE TABLE IF NOT EXISTS articles (
 	-- tanggal terima redaksi TIDAK ADA di Crossref/OAI (fakta probe 17 Des
 	-- 2026: pola dateReceived = 0 baris; kata "received" = teks abstrak).
 	deposited_date  TEXT,
+	-- E2 (spec enrichment §E2 — 17 Des 2026): URL PDF — prioritas Crossref
+	-- link[] content-type application/pdf → fallback OAI dc:identifier/
+	-- dc:relation URL http(s) dgn ".pdf". NULL = sumber tak punya (jujur,
+	-- tanpa tebakan). article_url TIDAK disentuh (jalur lain, 100% terisi).
+	pdf_url         TEXT,
 	source         TEXT    NOT NULL,           -- oai|crossref|doaj|landing (C3b: API sbg primer bila OAI gagal)
 	is_complete    INTEGER NOT NULL DEFAULT 0, -- 1 = artikel terisi penuh utk scope vol
 	provenance     TEXT    NOT NULL DEFAULT '{}',
@@ -430,9 +435,10 @@ func Open(path string) (*Store, error) {
 
 // addIncColumns menambah kolom incremental 1A (halaman/afiliasi) + 8A
 // (abstract_status) + S2 (orcid — spec v2.1) + E1 (published_date/
-// deposited_date — spec enrichment §E1) bila belum ada (migrasi ALTER
-// idempoten — pola addP1MetaColumns; approve user 12 Des 2026 + kontrak
-// 14 Des 2026 + 17 Des 2026). Nullable TANPA DEFAULT → baris lama = NULL jujur.
+// deposited_date) + E2 (pdf_url — spec enrichment §E1/§E2) bila belum ada
+// (migrasi ALTER idempoten — pola addP1MetaColumns; approve user 12 Des
+// 2026 + kontrak 14 Des 2026 + 17 Des 2026). Nullable TANPA DEFAULT →
+// baris lama = NULL jujur.
 func addIncColumns(db *sql.DB) error {
 	for _, m := range []struct{ tabel, deklarasi string }{
 		{"articles", "page_first TEXT"},
@@ -443,6 +449,7 @@ func addIncColumns(db *sql.DB) error {
 		{"articles", "language_detected TEXT"}, // S4: label bahasa (langdetect seed=0 — spek v2.1 §S4)
 		{"articles", "published_date TEXT"},    // E1: tanggal terbit re-parse raw_crossref (spec enrichment §E1)
 		{"articles", "deposited_date TEXT"},    // E1: tanggal deposit (created.date-time) — bukan received_date
+		{"articles", "pdf_url TEXT"},           // E2: URL PDF — Crossref link[] → OAI .pdf (spec enrichment §E2)
 	} {
 		kolom := strings.Fields(m.deklarasi)[0]
 		var n int

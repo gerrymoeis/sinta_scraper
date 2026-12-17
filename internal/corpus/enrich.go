@@ -24,6 +24,8 @@ package corpus
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -132,6 +134,203 @@ func angkaDariRaw(r json.RawMessage) string {
 		}
 	}
 	return b.String()
+}
+
+// ==== E2 (spec enrichment §E2 — 17 Des 2026): pdf_url ==== //
+
+// rxOAIField = dc:identifier / dc:field relation — isi elemen teks (Go
+// regexp RE2 TANPA backreference → pasangan ditulis eksplisit kiri-kanan).
+var rxOAIField = regexp.MustCompile(
+	`(?i)<dc:(?:identifier|relation)[^>]*>([^<]*)</dc:(?:identifier|relation)>`)
+
+// rxURLKandidat = kandidat URL http(s) di dalam satu nilai field OAI.
+var rxURLKandidat = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+// validHTTPURL = string BENAR-BENAR URL http(s) dgn host (bukan substring
+// buta — spek §E2.1: "verifikasi sendiri apakah benar URL"). Tolak juga URL
+// cacat hasil deposit: CR/LF mentah MAUPUN ter-escape %0d/%0a (fakta verif
+// 17 Des 2026: 1 link Crossref memuat "%0A" + URL kedua menempel — bukan
+// URL yang bisa dipakai, lebih jujur NULL).
+func validHTTPURL(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.ContainsAny(s, "\r\n\t") {
+		return false
+	}
+	ls := strings.ToLower(s)
+	if strings.Contains(ls, "%0d") || strings.Contains(ls, "%0a") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// parsePDFCrossref = 1 baris body raw_crossref route lengkap → URL PDF dari
+// link[] dgn content-type = application/pdf (case-insensitive) pertama yang
+// VALID. HTML dgn kata "pdf" di URL → TOLAK (filter konten, bukan substring);
+// "" = sumber tak punya PDF (jujur). Route select (tanpa link) → "".
+func parsePDFCrossref(body []byte) string {
+	var it struct {
+		Link []struct {
+			URL         string `json:"URL"`
+			ContentType string `json:"content-type"`
+		} `json:"link"`
+	}
+	if err := json.Unmarshal(body, &it); err != nil {
+		return "" // body bukan JSON → jujur kosong
+	}
+	for _, l := range it.Link {
+		if !strings.EqualFold(strings.TrimSpace(l.ContentType), "application/pdf") {
+			continue // bukan PDF menurut Crossref → tolak
+		}
+		u := strings.TrimSpace(l.URL)
+		if validHTTPURL(u) {
+			return u
+		}
+	}
+	return ""
+}
+
+// parsePDFOAI = 1 baris body raw_oai → URL PDF dari dc:identifier /
+// dc:relation: kandidat harus URL http(s) valid + mengandung ".pdf" (case-
+// insensitive). <dc:format>application/pdf</dc:format> TIDAK dihitung —
+// fakta probe 17 Des 2026: pola "87% pdf" = elemen format BUKAN URL.
+// Trailing baca (koma/titik/ kurung) dipangkas. "" = tak ada (jujur).
+func parsePDFOAI(body []byte) string {
+	for _, m := range rxOAIField.FindAllSubmatch(body, -1) {
+		val := string(m[1])
+		for _, c := range rxURLKandidat.FindAllString(val, -1) {
+			u := strings.TrimRight(strings.TrimSpace(c), ".,;)]}'\"")
+			if strings.Contains(strings.ToLower(u), ".pdf") && validHTTPURL(u) {
+				return u
+			}
+		}
+	}
+	return ""
+}
+
+// PDFReport = ringkasan jujur stage enrich E2 (log [RINGKASAN] main.go).
+type PDFReport struct {
+	RawCrossref int // baris raw_crossref ter-scan (semua jurnal)
+	RawOAI      int // baris raw_oai ter-scan
+	Target      int // artikel diuji
+	Updated     int // artikel ditulis (pdf_url non-NULL)
+	CrossrefSet int // terisi via Crossref link[] (prioritas ①)
+	OaiSet      int // terisi via OAI fallback (prioritas ②)
+	DecodeGagal int // body raw gagal decode (dilewati — jujur)
+}
+
+// RunEnrichPDFStage = E2 offline: re-parse raw_crossref + raw_oai →
+// articles.pdf_url. Idempoten: rerun report & nilai identik (stateless —
+// raw tak pernah ditulis; article_url TAK disentuh).
+func RunEnrichPDFStage(st *storage.Store, logf func(string, ...any)) (PDFReport, error) {
+	var rep PDFReport
+
+	type ent struct {
+		fetchedAt string
+		pdf       string
+	}
+
+	// ── langkah ①: Crossref link[] per DOI (riwayat terbaru menang) ──
+	perDOI := map[string]ent{}
+	gagalCR, err := st.ScanRawCrossref(func(jid int64, rid, ts string, body []byte) error {
+		rep.RawCrossref++
+		if strings.HasPrefix(rid, "http") {
+			return nil // route select: body tanpa link — dilewati
+		}
+		pdf := parsePDFCrossref(body)
+		k := strings.ToLower(strings.TrimSpace(rid))
+		if lama, ada := perDOI[k]; !ada || ts > lama.fetchedAt {
+			perDOI[k] = ent{ts, pdf} // append-only raw: TERBARU menang
+		}
+		return nil
+	})
+	rep.DecodeGagal += gagalCR
+	if err != nil {
+		return rep, fmt.Errorf("scan raw_crossref: %w", err)
+	}
+
+	// ── langkah ②: OAI URL .pdf per (jid, record_id) ──
+	// HANYA baris dgn PDF yang disimpan (re-fetch OAI = metadata sama;
+	// hemat memori: ~48 rb entri dgn .pdf vs 671 rb baris penuh). Antar
+	// baris berebut kunci → fetched_at TERBARU menang.
+	type oaiKey struct {
+		jid int64
+		rid string
+	}
+	perOAI := map[oaiKey]ent{}
+	gagalOAI, err := st.ScanRawOAI(func(jid int64, rid, ts string, body []byte) error {
+		rep.RawOAI++
+		pdf := parsePDFOAI(body)
+		if pdf == "" {
+			return nil // tanpa URL .pdf → tak disimpan (jujur)
+		}
+		k := oaiKey{jid, rid}
+		if lama, ada := perOAI[k]; !ada || ts > lama.fetchedAt {
+			perOAI[k] = ent{ts, pdf}
+		}
+		return nil
+	})
+	rep.DecodeGagal += gagalOAI
+	if err != nil {
+		return rep, fmt.Errorf("scan raw_oai: %w", err)
+	}
+	if logf != nil {
+		logf("[enrich-pdf] raw_crossref=%d (+decode gagal %d) · raw_oai=%d (+%d) · DOI dgn kandidat PDF=%d · OAI kunci PDF=%d",
+			rep.RawCrossref, gagalCR, rep.RawOAI, gagalOAI, len(perDOI), len(perOAI))
+	}
+
+	// ── kandidat per artikel: Crossref → fallback OAI ──
+	targets, err := st.EnrichTargets()
+	if err != nil {
+		return rep, fmt.Errorf("baca articles: %w", err)
+	}
+	rep.Target = len(targets)
+
+	up := make([]storage.ArticlePDFUpdate, 0, len(targets))
+	for _, a := range targets {
+		pdf := ""
+		via := ""
+		if a.DOI != "" {
+			if e, ok := perDOI[strings.ToLower(strings.TrimSpace(a.DOI))]; ok && e.pdf != "" {
+				pdf, via = e.pdf, "crossref"
+			}
+		}
+		if pdf == "" {
+			if e, ok := perOAI[oaiKey{a.JournalID, a.RecordID}]; ok {
+				pdf, via = e.pdf, "oai"
+			}
+		}
+		// TULIS PENUH (bukan skip-kosong): re-parse deterministik dari raw
+		// yang sama → hasil identik tiap run; menulis NULL utk yang kosong
+		// membuat stage SELF-HEALING bila parser diperbaiki (nilai basi dari
+		// versi lama ikut dibersihkan — fakta verif 17 Des 2026: 1 baris
+		// cacat %0A). Idempoten tetap terjaga (nilai sama ditulis ulang).
+		up = append(up, storage.ArticlePDFUpdate{
+			JournalID: a.JournalID, RecordID: a.RecordID, PDFURL: pdf,
+		})
+		if pdf != "" {
+			rep.Updated++
+			if via == "crossref" {
+				rep.CrossrefSet++
+			} else {
+				rep.OaiSet++
+			}
+		}
+	}
+
+	n, err := st.UpdateArticlePDFs(up)
+	if err != nil {
+		return rep, fmt.Errorf("tulis pdf_url: %w", err)
+	}
+	if logf != nil {
+		logf("[enrich-pdf] target=%d rows_disentuh=%d terisi=%d crossref=%d oai=%d (NULL=%d jujur)",
+			rep.Target, n, rep.Updated, rep.CrossrefSet, rep.OaiSet,
+			rep.Target-rep.Updated)
+	}
+	return rep, nil
 }
 
 // EnrichReport = ringkasan jujur stage enrich (log [RINGKASAN] main.go).

@@ -76,6 +76,95 @@ func (s *Store) ArticleTanggal(journalID int64, recordID string) (published, dep
 	return pub.String, dep.String, nil
 }
 
+// ==== E2 (spec enrichment §E2 — 17 Des 2026): pdf_url ==== //
+
+// ArticlePDFUpdate = 1 baris update kolom E2 (pdf_url). "" = NULL (jujur —
+// sumber tak punya PDF, bukan string kosong).
+type ArticlePDFUpdate struct {
+	JournalID int64
+	RecordID  string
+	PDFURL    string
+}
+
+// UpdateArticlePDFs = tulis batch pdf_url per (journal_id, record_id) —
+// pola UpdateArticleDates: satu transaksi per batch, kunci UNIQUE → 1 baris
+// per entri, "" → NULL, idempoten rerun. article_url TIDAK disentuh
+// (spek §E2.2 — UPDATE hanya menyebut pdf_url).
+func (s *Store) UpdateArticlePDFs(up []ArticlePDFUpdate) (int64, error) {
+	if len(up) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() // no-op setelah commit sukses
+	stmt, err := tx.Prepare(`UPDATE articles SET pdf_url = ?
+		WHERE journal_id = ? AND record_id = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	var total int64
+	for _, u := range up {
+		res, err := stmt.Exec(nullKosong(u.PDFURL), u.JournalID, u.RecordID)
+		if err != nil {
+			return 0, fmt.Errorf("articles j%d %s: %w", u.JournalID, u.RecordID, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// ArticlePdfURL = baca kolom pdf_url 1 artikel (NULL → "" jujur) — pemakaian:
+// test paket corpus + verifikasi sampel pasca-run.
+func (s *Store) ArticlePdfURL(journalID int64, recordID string) (string, error) {
+	var v sql.NullString
+	if err := s.db.QueryRow(
+		`SELECT pdf_url FROM articles WHERE journal_id = ? AND record_id = ?`,
+		journalID, recordID,
+	).Scan(&v); err != nil {
+		return "", err
+	}
+	return v.String, nil
+}
+
+// ScanRawOAI = streaming baca SEMUA baris raw_oai (semua jurnal; urut
+// journal_id, record_id, fetched_at → riwayat per record kronologis).
+// Pola ScanRawCrossref: body ter-decode gzip+base64 PER BARIS; decode gagal
+// → dilewati & dihitung (jujur), error I/O query tetap error.
+func (s *Store) ScanRawOAI(fn func(journalID int64, recordID, fetchedAt string, body []byte) error) (decodeGagal int, err error) {
+	rows, err := s.db.Query(`SELECT journal_id, record_id, fetched_at, body
+		FROM raw_oai ORDER BY journal_id, record_id, fetched_at`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var jid int64
+		var rid, ts, enc string
+		if err := rows.Scan(&jid, &rid, &ts, &enc); err != nil {
+			return decodeGagal, err
+		}
+		body, derr := ungzipB64(enc)
+		if derr != nil {
+			decodeGagal++
+			continue // dilewati jujur — tercatat di report
+		}
+		if err := fn(jid, rid, ts, body); err != nil {
+			return decodeGagal, err
+		}
+	}
+	return decodeGagal, rows.Err()
+}
+
 // EnrichTarget = baris artikel utk stage enrich (E1 tanggal · E2 pdf).
 // Volume/Issue pakai NullInt64: SQL NULL ≠ 0 — grup route select butuh
 // pembedaan jujur (0 bisa angka asli, NULL = gagal parse citation).

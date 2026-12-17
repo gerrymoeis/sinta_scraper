@@ -707,6 +707,22 @@ func main() {
 		log.Printf("[RINGKASAN] enrich: raw=%d decode_gagal=%d grup=%d grup_unik=%d target=%d update=%d published=%d deposited=%d",
 			enRes.RawCrossref, enRes.DecodeGagal, enRes.GrupSelect, enRes.GrupUnik,
 			enRes.Target, enRes.Updated, enRes.PublishedSet, enRes.DepositedSet)
+
+		// E2 (spec enrichment §E2 — 17 Des 2026): pdf_url dari Crossref
+		// link[] → fallback OAI .pdf — OFFLINE (tanpa GET baru).
+		log.Printf("stage enrich (E2): pdf_url — Crossref link[] PDF → OAI URL .pdf (offline)")
+		pStart := time.Now()
+		pdfRes, pdfErr := corpus.RunEnrichPDFStage(store, log.Printf)
+		log.Printf("stage enrich-pdf durasi: %.1fs", time.Since(pStart).Seconds())
+		if pdfErr != nil {
+			log.Printf("stage enrich-pdf GAGAL: %v", pdfErr)
+			if stageErr == nil {
+				stageErr = pdfErr
+			}
+		}
+		log.Printf("[RINGKASAN] enrich-pdf: raw=%d raw_oai=%d decode_gagal=%d target=%d update=%d crossref=%d oai=%d",
+			pdfRes.RawCrossref, pdfRes.RawOAI, pdfRes.DecodeGagal, pdfRes.Target,
+			pdfRes.Updated, pdfRes.CrossrefSet, pdfRes.OaiSet)
 	} else if stagesInclude(*stages, "enrich") {
 		log.Println("stage enrich dilewati — stop diminta")
 	}
