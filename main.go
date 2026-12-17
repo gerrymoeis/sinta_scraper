@@ -227,7 +227,8 @@ func main() {
 	var store *storage.Store
 	if stagesInclude(*stages, "sinta") || stagesInclude(*stages, "garuda") || stagesInclude(*stages, "ojs") ||
 		stagesInclude(*stages, "volume") || stagesInclude(*stages, "corpus") || stagesInclude(*stages, "abstract") ||
-		stagesInclude(*stages, "toc") || stagesInclude(*stages, "hostmap") || stagesInclude(*stages, "enrich") {
+		stagesInclude(*stages, "toc") || stagesInclude(*stages, "hostmap") || stagesInclude(*stages, "enrich") ||
+		stagesInclude(*stages, "refetch") {
 		s, err := storage.Open(*dbPath)
 		if err != nil {
 			log.Fatalf("GAGAL: buka db: %v", err)
@@ -727,6 +728,30 @@ func main() {
 		log.Println("stage enrich dilewati — stop diminta")
 	}
 
+	// ── Stage refetch E3 (spec enrichment §E3 — approve user 17 Des 2026):
+	// re-fetch Crossref works/{doi} → articles.funding + body ke tabel
+	// crossref_works_raw (bahan E4, keputusan user: tabel terpisah).
+	// ETIKA: polite pool mailto · delay per-host T5 bawaan client (jangan
+	// dimatikan) · resume = GET hanya DOI pending (200/404 selesai).
+	if stagesInclude(*stages, "refetch") && !stopflag.Stopped() {
+		log.Printf("stage refetch (E3): re-fetch works/{doi} → funding — polite mailto, delay T5 client")
+		rfStart := time.Now()
+		rg := garuda.NewClient("refetch", *userAgent, *minDelay, *maxDelay)
+		rfRes, rfErr := corpus.RunRefetchStage(store, rg, "gerry.23164@mhs.unesa.ac.id", log.Printf)
+		log.Printf("stage refetch durasi: %.1fs", time.Since(rfStart).Seconds())
+		if rfErr != nil {
+			log.Printf("stage refetch GAGAL: %v", rfErr)
+			if stageErr == nil {
+				stageErr = rfErr
+			}
+		}
+		log.Printf("[RINGKASAN] refetch: pending=%d ok=%d 404=%d gagal=%d retry=%d funding_set=%d funding_kosong=%d",
+			rfRes.Pending, rfRes.OK, rfRes.NotFound, rfRes.Gagal, rfRes.Retry,
+			rfRes.FundingSet, rfRes.FundingKosong)
+	} else if stagesInclude(*stages, "refetch") {
+		log.Println("stage refetch dilewati — stop diminta")
+	}
+
 	// ── Stage abstract (A5 — doc 47 §7): backfill abstrak dari landing ──
 	// URUTAN WAJIB: SETELAH corpus — upsert corpus menimpa abstract ke NULL
 	// (UpsertArticle: abstract_id = excluded.abstract_id) → kandidat A5 hilang
@@ -1008,12 +1033,12 @@ func validStages(v string) error {
 	if v == "all" {
 		return nil
 	}
-	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true, "hostmap": true, "enrich": true}
+	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true, "hostmap": true, "enrich": true, "refetch": true}
 	seen := map[string]bool{}
 	for _, tok := range strings.Split(v, ",") {
 		tok = strings.TrimSpace(tok)
 		if !valid[tok] {
-			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,toc,hostmap,enrich,pdf | all)", tok)
+			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,toc,hostmap,enrich,refetch,pdf | all)", tok)
 		}
 		if seen[tok] {
 			return fmt.Errorf("-stages stage %q duplikat", tok)

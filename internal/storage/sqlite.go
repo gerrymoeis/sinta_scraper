@@ -205,6 +205,11 @@ CREATE TABLE IF NOT EXISTS articles (
 	-- dc:relation URL http(s) dgn ".pdf". NULL = sumber tak punya (jujur,
 	-- tanpa tebakan). article_url TIDAK disentuh (jalur lain, 100% terisi).
 	pdf_url         TEXT,
+	-- E3 (spec enrichment §E3 — 17 Des 2026): dana riset dari re-fetch
+	-- works/{doi} message.funder[] — JSON ringkas [{"name","doi","award"}]
+	-- (keputusan format: JSON, dicatat di commit). NULL = sumber tak punya
+	-- / belum di-fetch (jujur); nol-timpa ketat (sekali terisi final).
+	funding         TEXT,
 	source         TEXT    NOT NULL,           -- oai|crossref|doaj|landing (C3b: API sbg primer bila OAI gagal)
 	is_complete    INTEGER NOT NULL DEFAULT 0, -- 1 = artikel terisi penuh utk scope vol
 	provenance     TEXT    NOT NULL DEFAULT '{}',
@@ -332,6 +337,19 @@ CREATE TABLE IF NOT EXISTS raw_toc (
 	body       TEXT    NOT NULL,               -- gzip + base64 (halaman mentah)
 	PRIMARY KEY (journal_id, record_id, fetched_at)
 );
+
+-- E3 (spec enrichment §E3 — 17 Des 2026): bahan re-fetch works/{doi} —
+-- TABEL TERPISAH dari raw_crossref (keputusan user 17 Des: E1/E2 tetap
+-- stabil walau data baru masuk). PK = doi → upsert, terbaru menang;
+-- sekaligus penanda resume (200/404 = selesai, lainnya diulang) + rincian
+-- GET jujur + bahan re-parse OFFLINE utk E4. body = gzip+base64 (pola raw).
+CREATE TABLE IF NOT EXISTS crossref_works_raw (
+	doi         TEXT    PRIMARY KEY,           -- lowercase-trim (kunci artikel)
+	http_status INTEGER NOT NULL,              -- 200 | 404 | 0/4xx/5xx (jujur)
+	body_gzip   TEXT,                          -- hanya utk 200; NULL utk 404/error
+	err         TEXT,                          -- pesan error jaringan; NULL bila 200/404
+	fetched_at  TEXT    NOT NULL               -- RFC3339Nano UTC
+);
 `
 
 type Store struct {
@@ -435,10 +453,10 @@ func Open(path string) (*Store, error) {
 
 // addIncColumns menambah kolom incremental 1A (halaman/afiliasi) + 8A
 // (abstract_status) + S2 (orcid — spec v2.1) + E1 (published_date/
-// deposited_date) + E2 (pdf_url — spec enrichment §E1/§E2) bila belum ada
-// (migrasi ALTER idempoten — pola addP1MetaColumns; approve user 12 Des
-// 2026 + kontrak 14 Des 2026 + 17 Des 2026). Nullable TANPA DEFAULT →
-// baris lama = NULL jujur.
+// deposited_date) + E2 (pdf_url) + E3 (funding — spec enrichment §E1–§E3)
+// bila belum ada (migrasi ALTER idempoten — pola addP1MetaColumns; approve
+// user 12 Des 2026 + kontrak 14 Des 2026 + 17 Des 2026). Nullable TANPA
+// DEFAULT → baris lama = NULL jujur.
 func addIncColumns(db *sql.DB) error {
 	for _, m := range []struct{ tabel, deklarasi string }{
 		{"articles", "page_first TEXT"},
@@ -450,6 +468,7 @@ func addIncColumns(db *sql.DB) error {
 		{"articles", "published_date TEXT"},    // E1: tanggal terbit re-parse raw_crossref (spec enrichment §E1)
 		{"articles", "deposited_date TEXT"},    // E1: tanggal deposit (created.date-time) — bukan received_date
 		{"articles", "pdf_url TEXT"},           // E2: URL PDF — Crossref link[] → OAI .pdf (spec enrichment §E2)
+		{"articles", "funding TEXT"},           // E3: dana riset — message.funder[] JSON (spec enrichment §E3)
 	} {
 		kolom := strings.Fields(m.deklarasi)[0]
 		var n int
