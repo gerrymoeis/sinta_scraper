@@ -33,6 +33,7 @@ func main() {
 	latestVol := flag.String("latest-vol", "1", "jumlah volume terbaru dari cakupan -year: angka (1) | all")
 	volN := flag.Int("vol-n", 1, "scope stage corpus: volume terakhir ke-N per jurnal (1 = terbaru [default]; 2 = HANYA volume terakhir kedua [tambahan tanpa ulang vol-1 — jalankan: -stages=corpus -vol-n 2 -refresh -db <db sama>]; dst; N melebihi vol tersedia → cap ke vol terlama) — doc 43 §5.1")
 	oaiMaxPages := flag.Int("oai-max-pages", corpus.DefaultMaxPages, "cap halaman resumption OAI ListRecords per jurnal (safety; O-C4 — naikkan bila log: resumption > N halaman cap safety)")
+	oaiProbe := flag.Bool("oai-probe", false, "S6b (approve user 18 Des 2026): probe-OAI-only — isi journal_source_profile.oai_url (fill-if-empty) utk jurnal canonical-ada + oai_url-kosong; HANYA kolom oai_url, TANPA sentuh ojs_status/canonical/fees (karantina #1); jalan di luar -stages, setelah stage yang diminta")
 	journalIDs := flag.String("journal", "", "scope stage corpus, volume & ojs: daftar ID jurnal (mis. 673,689 — di PowerShell WAJIB kutip) | kosong = semua — utk smoke C6 & re-run per jurnal (doc 43 §5.7)")
 	// Teknis bagaimana scrape berjalan
 	workers := flag.Int("workers", 4, "jumlah worker goroutine")
@@ -848,6 +849,44 @@ func main() {
 	}
 	if stagesInclude(*stages, "pdf") {
 		log.Println("[info] stage pdf = DIBATALKAN (keputusan user 14 Okt 2026: ABORT full-text — doc 43 §1; slot fakenya dialihkan ke keyword extraction, sudah tuntas) — tidak dijalankan: tanpa GET, tanpa data baru")
+	}
+
+	// ── S6b (approve user 18 Des 2026 — opsi B): probe-OAI-only ────────
+	// Isi journal_source_profile.oai_url (fill-if-empty) utk canonical-ada +
+	// oai_url-kosong. HANYA kolom oai_url — TANPA sentuh ojs_status/canonical/
+	// fees (karantina #1). Di luar -stages (jalan bila -oai-probe), SETELAH
+	// stage yang diminta (profile harus sudah ada).
+	if *oaiProbe && store != nil && !stopflag.Stopped() {
+		oaiStart := time.Now()
+		oaig := garuda.NewClient("oai-probe", *userAgent, *minDelay, *maxDelay)
+		oaiRes, oaiErr := ojs.RunOAIProbe(store, ojs.StageConfig{
+			Client:     oaig,
+			Solver:     oaig,       // 403/468 → tls-client + BrowserSolve (jalur normal GetPlain murni)
+			SolverMode: true,
+			RetryDelay: 2 * time.Second,
+			Logf:       log.Printf,
+		})
+		log.Printf("probe oai durasi: %.1fs", time.Since(oaiStart).Seconds())
+		switch {
+		case oaiErr != nil:
+			log.Printf("probe oai GAGAL: %v", oaiErr)
+			if stageErr == nil {
+				stageErr = oaiErr
+			}
+		case stopflag.Stopped() && !oaiRes.Verified:
+			log.Printf("probe oai DIHENTIKAN (stop diminta): %s", oaiRes.VerifyMsg)
+		case !oaiRes.Verified:
+			log.Printf("probe oai BELUM LENGKAP: %s", oaiRes.VerifyMsg)
+			log.Printf("resume: fill-if-empty (yang terisi tak diulang) — jalankan: %s",
+				resumeCommand(os.Args, *dbPath))
+			if stageErr == nil {
+				stageErr = fmt.Errorf("probe oai belum lengkap: %s", oaiRes.VerifyMsg)
+			}
+		}
+		if oaiRes != nil {
+			log.Printf("[RINGKASAN] oai-probe: target=%d copied=%d filled=%d no_oai=%d net_err=%d get=%d",
+				oaiRes.Target, oaiRes.Copied, oaiRes.Filled, oaiRes.NoOAI, oaiRes.NetErr, oaiRes.OAIGET)
+		}
 	}
 
 	// ── S4 — label bahasa (spek v2.1 §S4): isi language_detected via CLI
