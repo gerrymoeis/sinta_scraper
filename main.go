@@ -229,7 +229,7 @@ func main() {
 	if stagesInclude(*stages, "sinta") || stagesInclude(*stages, "garuda") || stagesInclude(*stages, "ojs") ||
 		stagesInclude(*stages, "volume") || stagesInclude(*stages, "corpus") || stagesInclude(*stages, "abstract") ||
 		stagesInclude(*stages, "toc") || stagesInclude(*stages, "hostmap") || stagesInclude(*stages, "enrich") ||
-		stagesInclude(*stages, "refetch") || stagesInclude(*stages, "refs") {
+		stagesInclude(*stages, "refetch") || stagesInclude(*stages, "refs") || *oaiProbe { // S6b: -oai-probe tanpa stage network pun butuh store (pola G9 C6)
 		s, err := storage.Open(*dbPath)
 		if err != nil {
 			log.Fatalf("GAGAL: buka db: %v", err)
