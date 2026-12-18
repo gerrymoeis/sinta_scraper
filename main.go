@@ -382,11 +382,14 @@ func main() {
 			log.Printf("stage ojs: scope rank=%v | journal=%v | refresh=%v", ranks, jids, *refresh)
 		}
 		ojsStart := time.Now()
+		og := garuda.NewClient("ojs", *userAgent, *minDelay, *maxDelay)
 		ojsRes, ojsErr := ojs.RunOJSStage(store, ojs.StageConfig{
 			Ranks:      ranks,
 			JournalIDs: jids,
 			Refresh:    *refresh,
-			Client:     garuda.NewClient("ojs", *userAgent, *minDelay, *maxDelay),
+			Client:     og,
+			Solver:     og,      // C3b-C (E5): 403/468 → tls-client + BrowserSolve — HANYA bila SolverMode
+			SolverMode: true,    // 31 pending WAF (403/468) → solver chromedp; jalur normal tetap GetPlain murni
 			RetryDelay: 2 * time.Second,
 			Workers:    *workers, // Tahap T4: pool per jurnal (sama dgn -workers sinta/corpus/volume)
 			Logf:       log.Printf,

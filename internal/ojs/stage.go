@@ -40,6 +40,14 @@ type PlainGetter interface {
 	GetPlain(rawURL, referer string) ([]byte, int, string, error)
 }
 
+// SolverGetter = GET anti-WAF C3b-C (pola identik corpus; approve user
+// 18 Des 2026 utk E5 — 31 jurnal pending diblokir 403/468): garuda.Client.Get
+// = std → bila 403 → Hybrid (tls-client → challenge → BrowserSolve chromedp
+// → cf_clearance per-host). Signature 3 nilai (tanpa final URL).
+type SolverGetter interface {
+	Get(rawURL, referer string) ([]byte, int, error)
+}
+
 // Pagu driver (default bila config ≤0): kandidat per jurnal (P1 butir 1 —
 // semua source; bukti 1 sumber bisa salah/stub/mati) & link policy per jurnal
 // (fallback §7.3 butir 5 — 2 GET/jurnal tipikal: home + 1 policy; 3 = buffer
@@ -60,6 +68,8 @@ type StageConfig struct {
 	JournalIDs []int64 // scope -journal (pola K1; nil = semua — Q2 2 Des 2026)
 	Refresh    bool    // abaikan resume SOURCE_RESOLVED
 	Client     PlainGetter
+	Solver     SolverGetter // C3b-C (E5): fallback 403/468 → tls-client + BrowserSolve — HANYA bila SolverMode
+	SolverMode bool         // aktifkan gerbang solver di getRetry (jalur normal TETAP GetPlain murni)
 	MaxCand    int           // kandidat/jurnal (≤0 → DefaultMaxCand)
 	MaxPolicy  int           // link policy/jurnal (≤0 → DefaultMaxPolicy)
 	RetryDelay time.Duration // jeda antar retry transien (0 = tanpa jeda — test)
@@ -783,9 +793,16 @@ func dedupeCandidates(t *storage.OjsTarget, maxCand int) []storage.OjsCand {
 
 // getRetry = GET tunggal + retry 1× transien (status 0/429/5xx/network —
 // §7.1 butir 7; GetPlain tanpa retry by design pagu per percobaan).
+// C3b-C (E5, approve user 18 Des 2026): bila SolverMode AKTIF dan balasan
+// = WAF 403/468 → GET ulang via Solver (garuda.Client.Get → tls-client →
+// challenge → BrowserSolve → cf_clearance per-host; jalur normal tetap
+// GetPlain murni — gerbang identik corpus E7g).
 func getRetry(cfg StageConfig, rawURL, referer string) ([]byte, int, string, error) {
 	body, st, final, err := cfg.Client.GetPlain(rawURL, referer)
 	if err == nil && !transien(st) {
+		if b, s, e, hit := solverGet(cfg, rawURL, referer, st); hit {
+			return b, s, rawURL, e
+		}
 		return body, st, final, nil
 	}
 	if cfg.RetryDelay > 0 {
@@ -793,6 +810,9 @@ func getRetry(cfg StageConfig, rawURL, referer string) ([]byte, int, string, err
 	}
 	body2, st2, final2, err2 := cfg.Client.GetPlain(rawURL, referer)
 	if err2 == nil && !transien(st2) {
+		if b, s, e, hit := solverGet(cfg, rawURL, referer, st2); hit {
+			return b, s, rawURL, e
+		}
 		return body2, st2, final2, nil
 	}
 	// Retry gagal juga — kembalikan hasil terakhir apa adanya (st/network
@@ -801,6 +821,18 @@ func getRetry(cfg StageConfig, rawURL, referer string) ([]byte, int, string, err
 		return body2, st2, final2, err2
 	}
 	return body2, st2, final2, nil
+}
+
+// solverGet = gerbang solver (pola identik corpus E7g): hit=true hanya bila
+// SolverMode + status WAF (403 CF/umum · 468 SafeLine). Gagal solve →
+// balasan jujur apa adanya (status non-200 → caller menangani sebagai
+// kegagalan).
+func solverGet(cfg StageConfig, rawURL, referer string, st int) (body []byte, status int, err error, hit bool) {
+	if !cfg.SolverMode || cfg.Solver == nil || (st != 403 && st != 468) {
+		return nil, 0, nil, false
+	}
+	b, s, e := cfg.Solver.Get(rawURL, referer)
+	return b, s, e, true
 }
 
 // transien = status layak retry 1× (429 WAF-limit & 5xx server; 403 WAF &
