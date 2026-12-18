@@ -307,6 +307,10 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 	cands := dedupeCandidates(t, maxCand)
 	if len(cands) == 0 {
 		rep.NoCandidate++
+		// E5 butir 2: non-terminal = wajib ber-bukti di journals.ojs_error.
+		if err := store.SetOjsError(t.ID, "tanpa kandidat URL (0 GET) — tak bisa diproses; rerun mencoba lagi"); err != nil {
+			return fmt.Errorf("ojs: ojs_error j%d: %w", t.ID, err)
+		}
 		logf("[ojs] j%d %q: TANPA KANDIDAT URL (jujur — 0 GET; tak bisa diproses)", t.ID, t.Name)
 		return nil
 	}
@@ -367,6 +371,12 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 			if err := store.SetOjsStatus(t.ID, "dead"); err != nil {
 				return fmt.Errorf("ojs: status j%d: %w", t.ID, err)
 			}
+			// E5 butir 2: bukti jujur utk status non-done (meski 'dead').
+			if err := store.SetOjsError(t.ID, fmt.Sprintf(
+				"canonical gagal: %d kandidat semua status-0 (network) ≥2 run berturut; flags=%v — dead final (run depan tetap mencoba pemulihan)",
+				len(cands), out.Flags)); err != nil {
+				return fmt.Errorf("ojs: ojs_error j%d: %w", t.ID, err)
+			}
 			logf("[ojs] j%d %q: canonical GAGAL — UNREACHABLE PERSISTEN (%d kandidat status-0 ≥2 run berturut; flags=%v) — kategori final jujur utk Verified, TANPA terminal (run depan mencoba lagi)",
 				t.ID, t.Name, len(cands), out.Flags)
 			return nil
@@ -420,6 +430,24 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 			// terminal" = flag terminal ikut dihapus; run depan mencoba lagi).
 			if err := store.SetPhase2(t.ID, "", flags, []string{FlagSourceResolved}, ""); err != nil {
 				return fmt.Errorf("ojs: flag j%d: %w", t.ID, err)
+			}
+			// E5 butir 2: bukti jujur utk jurnal yg TETAP pending (atau dead-404):
+			// status final per kandidat + flags resolve + klasifikasi nasib.
+			sts := make([]int, 0, len(gcands))
+			for _, c := range gcands {
+				sts = append(sts, c.Status)
+			}
+			bukti := fmt.Sprintf("canonical gagal: kandidat=%v; flags=%v; network_murni=%v", sts, flags, allNetwork)
+			switch {
+			case semua404_410(gcands):
+				bukti += "; SEMUA kandidat 404/410 permanen → ojs_status=dead"
+			case allNetwork:
+				bukti += "; murni network (status 0) → rerun wajib, tetap pending"
+			default:
+				bukti += "; respons final campuran (situs masih ada) → tetap pending, rerun mencoba lagi"
+			}
+			if err := store.SetOjsError(t.ID, bukti); err != nil {
+				return fmt.Errorf("ojs: ojs_error j%d: %w", t.ID, err)
 			}
 			logf("[ojs] j%d %q: canonical GAGAL (%d kandidat; flags=%v network_murni=%v) — tanpa terminal, rerun mencoba lagi",
 				t.ID, t.Name, len(cands), flags, allNetwork)
@@ -617,6 +645,10 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 			if err := store.SetOjsStatus(t.ID, "done"); err != nil {
 				return fmt.Errorf("ojs: status j%d: %w", t.ID, err)
 			}
+			// E5 butir 2: terminal sukses → bukti lama dihapus (tak basi).
+			if err := store.SetOjsError(t.ID, ""); err != nil {
+				return fmt.Errorf("ojs: ojs_error j%d: %w", t.ID, err)
+			}
 			rep.Resolved++
 			rep.PolicyPartial++
 			logf("[ojs] j%d %q: canonical=%q policy=%d fees=%v POLICY_PARTIAL (%d link persisten network) terminal",
@@ -631,6 +663,12 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 		// bila jurnal sebelumnya sudah terminal).
 		if err := store.SetPhase2(t.ID, "", flags, []string{FlagSourceResolved}, "policy GET gagal jaringan (belum terminal)"); err != nil {
 			return fmt.Errorf("ojs: flag j%d: %w", t.ID, err)
+		}
+		// E5 butir 2: non-terminal → bukti jujur (canonical ada, policy gagal).
+		if err := store.SetOjsError(t.ID, fmt.Sprintf(
+			"canonical=%q ada tapi %d link policy gagal jaringan (belum terminal) — rerun mengulang",
+			wURL, len(netFail))); err != nil {
+			return fmt.Errorf("ojs: ojs_error j%d: %w", t.ID, err)
 		}
 		logf("[ojs] j%d %q: canonical=%q policy GET GAGAL jaringan (%d link; fees=%v) — BELUM terminal, rerun mengulang",
 			t.ID, t.Name, wURL, len(links), fees != nil)
@@ -657,6 +695,10 @@ func processJournal(store *storage.Store, cfg StageConfig, rep *StageReport,
 	// S6: terminal sukses → 'done' + ojs_scraped_at (cermin hasil stage nyata).
 	if err := store.SetOjsStatus(t.ID, "done"); err != nil {
 		return fmt.Errorf("ojs: status j%d: %w", t.ID, err)
+	}
+	// E5 butir 2: terminal sukses → bukti lama dihapus (tak basi).
+	if err := store.SetOjsError(t.ID, ""); err != nil {
+		return fmt.Errorf("ojs: ojs_error j%d: %w", t.ID, err)
 	}
 	rep.Resolved++
 	logf("[ojs] j%d %q: canonical=%q platform=%s policy=%d fees=%v terminal",

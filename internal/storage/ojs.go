@@ -144,6 +144,36 @@ func (s *Store) OjsStatus(journalID int64) (status, scrapedAt string, err error)
 	return status, scrapedAt, nil
 }
 
+// SetOjsError = tulis bukti kegagalan stage ojs ke journals.ojs_error
+// (E5 butir 2 — spek enrichment 17 Des: jurnal yang TETAP pending setelah run
+// wajib ber-ojs_error terisi, bukan kosong). "" = bersih — dipanggil saat
+// terminal sukses supaya bukti basi run lama tak bertahan. Idempotent.
+// Sebelum E5 kolom ini tak pernah ditulis kode mana pun (temuan run-1/2:
+// bahkan 16 dead lama juga kosong).
+func (s *Store) SetOjsError(journalID int64, msg string) error {
+	_, err := s.db.Exec(`UPDATE journals SET ojs_error = ? WHERE id = ?`, msg, journalID)
+	if err != nil {
+		return fmt.Errorf("ojs_error: tulis j%d: %w", journalID, err)
+	}
+	return nil
+}
+
+// OjsError = baca journals.ojs_error SATU jurnal ("" = kosong — getter utk
+// test & verifikasi spek E5 butir 2).
+func (s *Store) OjsError(journalID int64) (string, error) {
+	var msg string
+	err := s.db.QueryRow(
+		`SELECT COALESCE(ojs_error, '') FROM journals WHERE id = ?`, journalID,
+	).Scan(&msg)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("ojs_error: baca j%d: %w", journalID, err)
+	}
+	return msg, nil
+}
+
 // PolicyPrev = status & waktu cek terakhir SATU baris journal_policy (bahan
 // deteksi policy-GET persisten — Opsi 2 approve 13 Okt; pola OjsCand utk
 // journal_urls). Konvensi journal_policy: http_status int — 0 = tak ada
