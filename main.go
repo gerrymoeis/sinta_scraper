@@ -439,11 +439,14 @@ func main() {
 			log.Printf("stage volume: scope rank=%v | journal=%v | refresh=%v", ranks, jids, *refresh)
 		}
 		volStart := time.Now()
+		vg := garuda.NewClient("volume", *userAgent, *minDelay, *maxDelay)
 		volRes, volErr := volume.RunVolumeStage(store, volume.StageConfig{
 			Ranks:          ranks,
 			JournalIDs:     jids,
 			Refresh:        *refresh,
-			Client:         garuda.NewClient("volume", *userAgent, *minDelay, *maxDelay),
+			Client:         vg,
+			Solver:         vg,   // C3b-C (E6): 403/468 → tls-client + BrowserSolve — HANYA bila SolverMode
+			SolverMode:     true, // E6: 23/24 home OJS 403 permanen → solver; jalur normal tetap GetPlain murni
 			RetryDelay:     2 * time.Second,
 			CrossrefMailto: "gerry.23164@mhs.unesa.ac.id",
 			Logf:           log.Printf,

@@ -39,6 +39,15 @@ type PlainGetter interface {
 	GetPlain(rawURL, referer string) ([]byte, int, string, error)
 }
 
+// SolverGetter = GET anti-WAF C3b-C (pola identik corpus E7g & ojs E5 —
+// approve user 18 Des 2026 utk E6): garuda.Client.Get = std → bila 403 →
+// Hybrid (tls-client → challenge → BrowserSolve chromedp → cf_clearance
+// per-host). Katalis: 23/24 home OJS kena 403 permanen tanpa solver →
+// archive mustahil → issue_url mustahil. Signature 3 nilai (tanpa final URL).
+type SolverGetter interface {
+	Get(rawURL, referer string) ([]byte, int, error)
+}
+
 const (
 	// DefaultMaxTOC = safety cap TOC/jurnal. 40 = window V3 (3 tahun) × 12
 	// bulan + buffer — jurnal bulanan WindowTOCable=36 HARUS ter-TOC penuh
@@ -54,6 +63,8 @@ type StageConfig struct {
 	JournalIDs      []int64 // opsi: scope ID jurnal (kosong = semua) — pola -journal corpus
 	Refresh         bool
 	Client          PlainGetter
+	Solver          SolverGetter // C3b-C (E6): fallback 403/468 → tls-client + BrowserSolve — HANYA bila SolverMode
+	SolverMode      bool         // aktifkan gerbang solver di getRetry (jalur normal TETAP GetPlain murni)
 	RetryDelay      time.Duration // jeda antar retry transien (0 = test)
 	MaxTOC          int           // ≤0 → DefaultMaxTOC
 	MaxArchivePages int           // ≤0 → DefaultMaxArchivePages
@@ -657,10 +668,15 @@ func tocTargets(issuesJSON string, ws, we int64, maxTOC int) []string {
 	return out
 }
 
-// getRetry = GET + retry 1× transien (pola ojs.StageConfig).
+// getRetry = GET + retry 1× transien (pola ojs.StageConfig). Gerbang solver
+// C3b-C (E6): bila status final WAF (403/468) + SolverMode → solverGet —
+// jalur normal TETAP GetPlain murni (pola identik corpus E7g & ojs E5).
 func getRetry(cfg StageConfig, rawURL, referer string) ([]byte, int, string, error) {
 	body, st, final, err := cfg.Client.GetPlain(rawURL, referer)
 	if err == nil && !transien(st) {
+		if b, s, e, hit := solverGet(cfg, rawURL, referer, st); hit {
+			return b, s, rawURL, e
+		}
 		return body, st, final, nil
 	}
 	if cfg.RetryDelay > 0 {
@@ -668,12 +684,27 @@ func getRetry(cfg StageConfig, rawURL, referer string) ([]byte, int, string, err
 	}
 	body2, st2, final2, err2 := cfg.Client.GetPlain(rawURL, referer)
 	if err2 == nil && !transien(st2) {
+		if b, s, e, hit := solverGet(cfg, rawURL, referer, st2); hit {
+			return b, s, rawURL, e
+		}
 		return body2, st2, final2, nil
 	}
 	if err2 != nil {
 		return body2, st2, final2, err2
 	}
 	return body2, st2, final2, nil
+}
+
+// solverGet = gerbang solver (pola identik corpus E7g & ojs E5): hit=true
+// hanya bila SolverMode + status WAF (403 CF/umum · 468 SafeLine). Gagal
+// solve → balasan jujur apa adanya (status non-200 → caller menangani
+// sebagai kegagalan — Fix-A1 crossref-only / ANCHOR GAGAL tetap jujur).
+func solverGet(cfg StageConfig, rawURL, referer string, st int) (body []byte, status int, err error, hit bool) {
+	if !cfg.SolverMode || cfg.Solver == nil || (st != 403 && st != 468) {
+		return nil, 0, nil, false
+	}
+	b, s, e := cfg.Solver.Get(rawURL, referer)
+	return b, s, e, true
 }
 
 func transien(st int) bool { return st == 0 || st == 429 || st >= 500 }
