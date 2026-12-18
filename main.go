@@ -228,7 +228,7 @@ func main() {
 	if stagesInclude(*stages, "sinta") || stagesInclude(*stages, "garuda") || stagesInclude(*stages, "ojs") ||
 		stagesInclude(*stages, "volume") || stagesInclude(*stages, "corpus") || stagesInclude(*stages, "abstract") ||
 		stagesInclude(*stages, "toc") || stagesInclude(*stages, "hostmap") || stagesInclude(*stages, "enrich") ||
-		stagesInclude(*stages, "refetch") {
+		stagesInclude(*stages, "refetch") || stagesInclude(*stages, "refs") {
 		s, err := storage.Open(*dbPath)
 		if err != nil {
 			log.Fatalf("GAGAL: buka db: %v", err)
@@ -752,6 +752,28 @@ func main() {
 		log.Println("stage refetch dilewati — stop diminta")
 	}
 
+	// ── Stage refs E4 (spec enrichment §E4 — 17 Des 2026): daftar rujukan
+	// dari re-parse OFFLINE crossref_works_raw (bahan E3 — TANPA GET kedua)
+	// → article_references (tutup-ulis, provenance per baris). Fallback
+	// OpenAlex menyusul (keputusan skala ditanyakan dgn fakta).
+	if stagesInclude(*stages, "refs") && !stopflag.Stopped() {
+		log.Printf("stage refs (E4): article_references — re-parse offline crossref_works_raw (tanpa GET)")
+		rsStart := time.Now()
+		rsRes, rsErr := corpus.RunRefsStage(store, log.Printf)
+		log.Printf("stage refs durasi: %.1fs", time.Since(rsStart).Seconds())
+		if rsErr != nil {
+			log.Printf("stage refs GAGAL: %v", rsErr)
+			if stageErr == nil {
+				stageErr = rsErr
+			}
+		}
+		log.Printf("[RINGKASAN] refs: raw200=%d skip=%d bahan=%d artikel_refs=%d baris=%d tanpa_artikel=%d decode_gagal=%d",
+			rsRes.RawOK, rsRes.RawSkip, rsRes.ArtikelBahan, rsRes.ArtikelRefs,
+			rsRes.Baris, rsRes.TanpaArtikel, rsRes.DecodeGagal)
+	} else if stagesInclude(*stages, "refs") {
+		log.Println("stage refs dilewati — stop diminta")
+	}
+
 	// ── Stage abstract (A5 — doc 47 §7): backfill abstrak dari landing ──
 	// URUTAN WAJIB: SETELAH corpus — upsert corpus menimpa abstract ke NULL
 	// (UpsertArticle: abstract_id = excluded.abstract_id) → kandidat A5 hilang
@@ -1033,12 +1055,12 @@ func validStages(v string) error {
 	if v == "all" {
 		return nil
 	}
-	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true, "hostmap": true, "enrich": true, "refetch": true}
+	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true, "hostmap": true, "enrich": true, "refetch": true, "refs": true}
 	seen := map[string]bool{}
 	for _, tok := range strings.Split(v, ",") {
 		tok = strings.TrimSpace(tok)
 		if !valid[tok] {
-			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,toc,hostmap,enrich,refetch,pdf | all)", tok)
+			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,toc,hostmap,enrich,refetch,refs,pdf | all)", tok)
 		}
 		if seen[tok] {
 			return fmt.Errorf("-stages stage %q duplikat", tok)

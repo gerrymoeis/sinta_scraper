@@ -350,6 +350,25 @@ CREATE TABLE IF NOT EXISTS crossref_works_raw (
 	err         TEXT,                          -- pesan error jaringan; NULL bila 200/404
 	fetched_at  TEXT    NOT NULL               -- RFC3339Nano UTC
 );
+
+-- E4 (spec enrichment §E4 — 17 Des 2026): daftar rujukan per artikel —
+-- sumber: re-parse OFFLINE crossref_works_raw (reference[]) dulu; fallback
+-- OpenAlex referenced_works (menyusul — provenance per baris via source).
+-- ref_index = posisi ASLI dlm array sumber (0-based). Idempoten: tutup-ulis
+-- per artikel (DELETE lalu INSERT dalam SATU transaksi — run ulang tak
+-- menggandakan). Sengaja TANPA FK (staging jujur, pola raw_*).
+CREATE TABLE IF NOT EXISTS article_references (
+	journal_id    INTEGER NOT NULL,
+	record_id     TEXT    NOT NULL,
+	ref_index     INTEGER NOT NULL,            -- urutan asli dlm reference[]
+	unstructured  TEXT,                        -- teks rujukan bebas (NULL jujur)
+	doi           TEXT,                        -- DOI rujukan (NULL jujur)
+	author        TEXT,
+	year          TEXT,                        -- STRING (Crossref year teks; "n.d." jujur)
+	title         TEXT,                        -- article-title rujukan
+	source        TEXT    NOT NULL,            -- provenance WAJIB (spek E4): crossref | openalex
+	PRIMARY KEY (journal_id, record_id, ref_index)
+);
 `
 
 type Store struct {
