@@ -229,7 +229,8 @@ func main() {
 	if stagesInclude(*stages, "sinta") || stagesInclude(*stages, "garuda") || stagesInclude(*stages, "ojs") ||
 		stagesInclude(*stages, "volume") || stagesInclude(*stages, "corpus") || stagesInclude(*stages, "abstract") ||
 		stagesInclude(*stages, "toc") || stagesInclude(*stages, "hostmap") || stagesInclude(*stages, "enrich") ||
-		stagesInclude(*stages, "refetch") || stagesInclude(*stages, "refs") || *oaiProbe { // S6b: -oai-probe tanpa stage network pun butuh store (pola G9 C6)
+		stagesInclude(*stages, "refetch") || stagesInclude(*stages, "refs") ||
+		stagesInclude(*stages, "orcid") || *oaiProbe { // S6b: -oai-probe tanpa stage network pun butuh store (pola G9 C6)
 		s, err := storage.Open(*dbPath)
 		if err != nil {
 			log.Fatalf("GAGAL: buka db: %v", err)
@@ -781,6 +782,30 @@ func main() {
 		log.Println("stage refs dilewati — stop diminta")
 	}
 
+	// ── Stage orcid O1 (spec enrichment §1(b) — approve user 19 Des 2026):
+	// isi article_authors.orcid FILL-IF-EMPTY dari author[] re-parse OFFLINE
+	// crossref_works_raw (bahan E3 — TANPA GET kedua, D97). Matching opsi B:
+	// whole-group semantik S2 + normalisasi koma "Family, Given" (keputusan
+	// user 19 Des — riset: 48.145 baris / +5.909 artikel bila match).
+	if stagesInclude(*stages, "orcid") && !stopflag.Stopped() {
+		log.Printf("stage orcid (O1): article_authors.orcid — re-parse offline crossref_works_raw (tanpa GET)")
+		ocStart := time.Now()
+		ocRes, ocErr := corpus.RunOrcidStage(store, log.Printf)
+		log.Printf("stage orcid durasi: %.1fs", time.Since(ocStart).Seconds())
+		if ocErr != nil {
+			log.Printf("stage orcid GAGAL: %v", ocErr)
+			if stageErr == nil {
+				stageErr = ocErr
+			}
+		}
+		log.Printf("[RINGKASAN] orcid: raw200=%d skip=%d tanpa_penulis=%d tanpa_orcid=%d artikel=%d cocok=%d isi_artikel=%d isi_baris=%d nol_baru=%d tanpa_artikel=%d decode_gagal=%d",
+			ocRes.RawOK, ocRes.RawSkip, ocRes.TanpaPenulis, ocRes.TanpaORCID,
+			ocRes.Artikel, ocRes.Cocok, ocRes.ArtikelIsi, ocRes.Isi, ocRes.NolBaru,
+			ocRes.TanpaArtikel, ocRes.DecodeGagal)
+	} else if stagesInclude(*stages, "orcid") {
+		log.Println("stage orcid dilewati — stop diminta")
+	}
+
 	// ── Stage abstract (A5 — doc 47 §7): backfill abstrak dari landing ──
 	// URUTAN WAJIB: SETELAH corpus — upsert corpus menimpa abstract ke NULL
 	// (UpsertArticle: abstract_id = excluded.abstract_id) → kandidat A5 hilang
@@ -1100,12 +1125,12 @@ func validStages(v string) error {
 	if v == "all" {
 		return nil
 	}
-	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true, "hostmap": true, "enrich": true, "refetch": true, "refs": true}
+	valid := map[string]bool{"sinta": true, "garuda": true, "ojs": true, "volume": true, "corpus": true, "abstract": true, "toc": true, "pdf": true, "hostmap": true, "enrich": true, "refetch": true, "refs": true, "orcid": true}
 	seen := map[string]bool{}
 	for _, tok := range strings.Split(v, ",") {
 		tok = strings.TrimSpace(tok)
 		if !valid[tok] {
-			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,toc,hostmap,enrich,refetch,refs,pdf | all)", tok)
+			return fmt.Errorf("-stages tidak valid: %q (pakai sinta,garuda,ojs,volume,corpus,abstract,toc,hostmap,enrich,refetch,refs,orcid,pdf | all)", tok)
 		}
 		if seen[tok] {
 			return fmt.Errorf("-stages stage %q duplikat", tok)
